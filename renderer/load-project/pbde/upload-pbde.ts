@@ -13,6 +13,9 @@ import { prepareMcfunctionFiles } from '../mcfunction/mcfunction-import';
 import { currentLoadGen } from '../display/display-instancing';
 import { trackProjectEdit, deferProjectChange, commitFocusedProjectEdit, settleCurrentProjectEdits } from '../../save/pending-edits';
 import { autoSave } from '../../save/auto/auto-save';
+import { forgetProjectSaveState, isProjectDirty, markProjectSaved } from '../../save/save-state';
+import { refreshSaveIndicator } from '../../ui/toolbar/save-indicator';
+import { openUnsavedChangesDialog } from '../../ui/dialogs/new-project';
 import { encodePdeProjectSteps, validatePdeProjectSteps } from '../../save/pde-format';
 import { serializeProjectSteps } from '../../save/project-state';
 import { disposeProjectResources } from '../display/project-resources';
@@ -87,8 +90,7 @@ let projectTabDropMarkerClass: 'project-tab-drop-before' | 'project-tab-drop-aft
 
 export { loadedObjectGroup, addProject, loadpbde as openProjects };
 
-export function getActiveProjectId(): string | undefined { return projects[activeProject]?.id; }
-export function hasProject(id: string): boolean { return projects.some(project => project.id === id); }
+export function getActiveProjectId(): string | undefined { return projects[activeProject]?.id; }export function hasProject(id: string): boolean { return projects.some(project => project.id === id); }
 
 function registerProjectAutoSave(project: ProjectState): void {
     autoSave.register(project.id, function* () {
@@ -262,6 +264,7 @@ export function replaceProject(): void {
     const previous = projects[index];
     const previousId = previous.id;
     autoSave.forget(previousId);
+    forgetProjectSaveState(previousId);
     window.ipcApi.forgetProjectSavePath?.(previousId);
     projects[index] = { id: crypto.randomUUID(), autoSaveRevision: 0, children: [], data: {} };
     activeProject = -1;
@@ -278,6 +281,7 @@ function deleteProject(index: number): void {
     saveActiveProject();
     const deleted = projects[index];
     autoSave.forget(deletedId);
+    forgetProjectSaveState(deletedId);
     window.ipcApi.forgetProjectSavePath?.(deletedId);
     if (index !== activeProject) {
         const activeId = projects[activeProject]?.id;
@@ -320,6 +324,7 @@ function renderProjectTabs(): void {
     next.disabled = !enabled;
     const name = (projects[activeProject]?.data.projectDetails as Record<string, string> | undefined)?.name;
     tab.textContent = name || '프로젝트 탭';
+    refreshSaveIndicator();
     menu.replaceChildren(...projects.map((project, index) => {
         const row = document.createElement('div');
         row.className = 'project-tab-row';
@@ -510,7 +515,9 @@ async function loadpbde(files: File | File[], reuseCurrentProject = false): Prom
                 else await loadAndRenderPbde(imported.file, false, generation);
             } finally { autoSave.resume(project.id); }
             if (generation !== currentLoadGen) return;
-            window.ipcApi.forgetProjectSavePath?.(projects[activeProject].id);
+            markProjectSaved(project.id);
+            // A .pde opened from disk saves back to itself; anything else asks for a path.
+            window.ipcApi.rememberProjectSavePath?.(project.id, imported.file, (loadedObjectGroup.userData.projectDetails as { name?: string } | undefined)?.name ?? '');
             window.dispatchEvent(new CustomEvent('pde:active-project-changed', { detail: projects[activeProject].id }));
             updateProjectDetails();
             saveActiveProject();
@@ -662,7 +669,11 @@ function createDropModal(files?: File[]) {
     if (newProjectBtn) {
         newProjectBtn.addEventListener('click', () => {
             if (files && files.length > 0) {
-                void trackProjectEdit(loadpbde(files, reuseCurrentProject?.checked));
+                const reuse = reuseCurrentProject?.checked;
+                const open = () => { void trackProjectEdit(loadpbde(files, reuse)); };
+                const id = getActiveProjectId();
+                if (reuse && id && isProjectDirty(id)) openUnsavedChangesDialog('현재 프로젝트를 대체하시겠습니까?', open);
+                else open();
             }
             closeDropModal();
         });

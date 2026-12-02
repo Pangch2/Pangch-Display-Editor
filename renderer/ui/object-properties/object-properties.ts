@@ -38,6 +38,7 @@ import { hexToRgb, openColorPicker, rgbToHex } from '../common/color-picker';
 import { isValidSpriteReference, openSpriteAtlasPicker, openSpritePicker, resolveSpriteReference } from '../common/sprite-atlas-picker';
 import { evaluateMathExpression } from '../../math-expression';
 import { normalizeTransformInput, turnMatrix } from './transform-input-value';
+import { isRigJointLocked, rigJointLockEvents } from '../../rig/rig-joint-preview';
 import { initDragAlignInput, initDragValueInput } from '../common/drag-value-input';
 import { renderModelTransform } from '../../animation/animation-state';
 import { getInstancePivot, hasInstanceHatData, objectRef, objectSlots, objectUuidAt, objectWorldMatrix, setInstancePivot, type ObjectBatch } from '../../scene-store/object-access';
@@ -1012,6 +1013,7 @@ function renderObject(mesh: ObjectBatch, instanceId: number, index: number, pivo
         return nextMatrix;
     }, captureTransformHistory);
     section.append(propertySection('matrix', matrixParts[0] as HTMLElement, ...matrixParts.slice(1)));
+    if (isRigJointLocked(loadedObjectGroup, [uuid])) lockTransformParts([...transformSection.children].slice(1).concat(matrixParts.slice(1)));
 
     const nbt = document.createElement('input');
     const objectNbt = loadedObjectGroup.userData.objectNbt as Map<string, string> | undefined;
@@ -1995,6 +1997,23 @@ function handlePropertySectionResize(entries: ResizeObserverEntry[]): void {
     if (heightChanged || viewportChanged) schedulePropertySectionRender();
 }
 
+const jointLockedTitle = '관절 미리보기가 켜져 있는 동안 관절 조각은 옮길 수 없습니다.';
+/** Transform rows of a joint piece under the joint preview: shown, not editable. */
+function lockTransformParts(parts: Element[]): void {
+    for (const part of parts as HTMLElement[]) {
+        part.inert = true;
+        part.title = jointLockedTitle;
+        part.classList.add('object-property-locked');
+    }
+}
+
+function syncMultiSelectionLock(uuids: Iterable<string>): void {
+    const locked = isRigJointLocked(loadedObjectGroup, uuids);
+    multiSelectionPivot.inert = locked;
+    multiSelectionPivot.title = locked ? jointLockedTitle : '';
+    multiSelectionPivot.classList.toggle('object-property-locked', locked);
+}
+
 function renderSelection(selection?: SelectionState, pivotWorld?: Vector3, multiCustomPivotLocal?: Vector3, renderMulti = true): void {
     const groups = loadedObjectGroup.userData.groups as Map<string, GroupData> | undefined;
     const current: PropertySelection[] = [
@@ -2008,6 +2027,7 @@ function renderSelection(selection?: SelectionState, pivotWorld?: Vector3, multi
         })
     ];
     if (renderMulti) renderMultiSelectionProperties(selection, pivotWorld, current.length > 1 ? multiCustomPivotLocal ?? new Vector3() : undefined);
+    syncMultiSelectionLock(selection?.objects ?? []);
     const propertyPivotWorld = current.length === 1 ? pivotWorld : undefined;
     selectionOrder = current;
     const selected = selectionOrder.length > 0;
@@ -2085,6 +2105,11 @@ window.addEventListener('pde:replace-object-selection', () => {
 });
 window.addEventListener('pde:selection-changed', event => renderSelection((event as CustomEvent<SelectionState>).detail));
 window.addEventListener('pde:history-restored', () => {
+    clearRenderedPropertySections();
+    schedulePropertySectionRender();
+});
+for (const name of rigJointLockEvents) window.addEventListener(name, () => {
+    syncMultiSelectionLock(selectionOrder.flatMap(item => 'uuid' in item ? [item.uuid] : []));
     clearRenderedPropertySections();
     schedulePropertySectionRender();
 });

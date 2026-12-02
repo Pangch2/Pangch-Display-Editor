@@ -6,7 +6,14 @@ export type Vec3 = [number, number, number];
  * A Blockbench armature bone. `origin` is where it turns, given like Blockbench in its parent's unrotated frame (its offset from the
  * parent's origin turns with the parent); `rotation` (degrees, ZYX like Blockbench) turns its own frame, and the bone points along its +Y.
  */
-export type RigBone = { id: string; name: string; parent: string | null; origin: Vec3; rotation: Vec3; length: number; width: number; color: number };
+export type RigBone = { id: string; name: string; parent: string | null; origin: Vec3; rotation: Vec3; length: number; width: number; color: number; joint?: RigJoint };
+/**
+ * A joint at this bone's origin (straight is this bone with no rotation of its own). A display weighted to this bone and its parent
+ * only is the joint piece: at any bend it is sheared to bridge the gap the bend opens with a flat chamfer from where the parent's own
+ * displays end to where the child's begin. Joint pieces weighted differently share the bend and the twist, so copies round the joint.
+ * `start`/`end` (degrees) are left from an earlier blend toward the fill and no longer used; files keep them.
+ */
+export type RigJoint = { start: number; end: number };
 /** A Blockbench null object: never exported; with ikTarget (chain end bone) and ikSource (chain start bone) the chain reaches for it. */
 export type RigNull = { id: string; name: string; parent: string | null; position: Vec3; ikTarget?: string; ikSource?: string; ikPole?: string };
 /** weights: display uuid → bone id → weight. A display is one skinned "vertex": it follows the weighted blend of its bones' moves. */
@@ -208,6 +215,16 @@ function objectCenter(root: Group, id: string): Vector3 | undefined {
     return (getInstanceLocalBox(ref.mesh, ref.instanceId)?.getCenter(new Vector3()) ?? new Vector3()).applyMatrix4(world).applyMatrix4(root.matrixWorld.clone().invert());
 }
 
+/** Root-space corners of a display's model box. */
+function objectCorners(root: Group, id: string): Vector3[] | undefined {
+    const ref = objectRef(root, id), box = ref && getInstanceLocalBox(ref.mesh, ref.instanceId);
+    if (!ref || !box) return undefined;
+    ref.mesh.updateWorldMatrix(true, false);
+    root.updateWorldMatrix(true, false);
+    const toRoot = root.matrixWorld.clone().invert().multiply(getInstanceWorldMatrix(ref.mesh, ref.instanceId, new Matrix4()));
+    return [0, 1, 2, 3, 4, 5, 6, 7].map(index => new Vector3(index & 1 ? box.max.x : box.min.x, index & 2 ? box.max.y : box.min.y, index & 4 ? box.max.z : box.min.z).applyMatrix4(toRoot));
+}
+
 /** Distance from a point to each bone's rest segment (origin to tip). */
 export function nearestRigBone(armature: RigArmature, point: Vector3, worlds = rigRestWorlds(armature)): RigBone | undefined {
     let best: RigBone | undefined, distance = Infinity;
@@ -237,6 +254,116 @@ export function bindRigObjects(root: Group, armatureId: string, ids: Iterable<st
         count++;
     }
     return count;
+}
+
+/** The joint bone a display is the joint piece of: it is weighted to exactly that bone and its parent. */
+export function rigJointBone(armature: RigArmature, weights: Record<string, number>): RigBone | undefined {
+    const bound = Object.keys(weights).filter(id => weights[id] > 0);
+    return bound.length === 2 ? armature.bones.find(bone => bone.joint && bone.parent && bound.includes(bone.id) && bound.includes(bone.parent)) : undefined;
+}
+
+/** A copy of a display keeps its bone binding: its weights in every armature. */
+export function copyRigBinding(root: Group, source: string, target: string): void {
+    for (const armature of (root.userData.rig as RigData | undefined)?.armatures ?? []) {
+        if (armature.weights[source]) armature.weights[target] = { ...armature.weights[source] };
+    }
+}
+
+/** Tests for a neighboring tile in the plate's own plane, including when the section is tilted relative to the bone. */
+function besideJointPlate(corners: Vector3[], center: Vector3, axis: Vector3): (point: Vector3) => boolean {
+    const edges = [1, 2, 4].map(index => corners[index].clone().sub(corners[0]));
+    const normals = edges.map((_, i) => new Vector3().crossVectors(edges[(i + 1) % 3], edges[(i + 2) % 3]));
+    // The face covering the most area across the bone is the plate face.
+    const face = normals.reduce((best, normal, i) => Math.abs(normal.dot(axis)) > Math.abs(normals[best].dot(axis)) ? i : best, 0);
+    const normal = normals[face].normalize();
+    if (!normal.lengthSq()) return () => false;
+    const halfThickness = Math.abs(normal.dot(edges[face])) / 2;
+    const toPlate = new Matrix4().makeBasis(edges[(face + 1) % 3], edges[(face + 2) % 3], normal).setPosition(center).invert();
+    return point => {
+        const { x, y, z } = point.clone().applyMatrix4(toPlate);
+        return Math.abs(z) <= halfThickness + 1e-6 && (Math.abs(x) > 0.5 || Math.abs(y) > 0.5);
+    };
+}
+
+/**
+ * Automatic weights, redone for the given displays (binding them to this armature): each follows its nearest bone, except thin
+ * plates lying across a joint (the origin of a bone with its joint on), which are shared between that bone and its parent. Plates
+ * side by side (a joint section built from several displays) are one layer; copies stacked on one spot are the layers, spread evenly
+ * from the parent's side ((k+1)/(n+1) to the bone for the k-th of n), so they round the joint.
+ */
+export function autoRigWeights(root: Group, armatureId: string, ids: Iterable<string>): number {
+    const rig = rigData(root), armature = rig.armatures.find(entry => entry.id === armatureId);
+    if (!armature?.bones.length) throw new Error('본이 있는 아마추어를 선택해 주세요.');
+    const worlds = rigRestWorlds(armature), order = [...(root.userData.objectUuidToInstance as Map<string, unknown> | undefined)?.keys() ?? []];
+    const joints = armature.bones.filter(bone => bone.joint && bone.parent && worlds.has(bone.parent));
+    const plates = new Map<RigBone, { id: string; along: number; rank: number; center: Vector3; beside: (point: Vector3) => boolean }[]>();
+    let count = 0;
+    for (const id of ids) {
+        const corners = objectCorners(root, id);
+        if (!corners) continue;
+        const center = corners.reduce((sum, point) => sum.add(point), new Vector3()).multiplyScalar(1 / 8);
+        let along = 0, wide = 0;
+        const side = new Vector3(), axis = new Vector3();
+        // Thin along the bone, across it within the bones' width (or its own), with the joint inside or near its thickness.
+        const joint = joints.find(bone => {
+            const at = new Vector3().setFromMatrixPosition(worlds.get(bone.id)!);
+            axis.setFromMatrixColumn(worlds.get(bone.parent!)!, 1).normalize();
+            const depths = corners.map(point => point.clone().sub(at).dot(axis)), thick = Math.max(...depths) - Math.min(...depths);
+            const flat = (point: Vector3) => point.clone().sub(at).projectOnPlane(axis);
+            wide = 2 * Math.max(...corners.map(point => point.clone().sub(center).projectOnPlane(axis).length()));
+            const reach = Math.max(wide / 4, bone.width / 2, armature.bones.find(entry => entry.id === bone.parent)!.width / 2);
+            along = center.dot(axis);
+            side.copy(flat(center));
+            return thick < wide / 2 && Math.min(...depths) <= wide / 4 && Math.max(...depths) >= -wide / 4 && side.length() <= reach;
+        });
+        for (const other of rig.armatures) delete other.weights[id];
+        count++;
+        if (joint) {
+            const plate = { id, along, rank: order.indexOf(id), center, beside: besideJointPlate(corners, center, axis) }, list = plates.get(joint);
+            if (list) list.push(plate); else plates.set(joint, [plate]);
+            continue;
+        }
+        armature.weights[id] = { [nearestRigBone(armature, center, worlds)!.id]: 1 };
+    }
+    const round = (value: number) => Math.round(value * 1e4) / 1e4;
+    for (const [joint, list] of plates) {
+        list.sort((a, b) => Math.abs(a.along - b.along) > 1e-6 ? a.along - b.along : a.rank - b.rank);
+        const layers: (typeof list)[] = [];
+        for (const plate of list) {
+            const layer = layers.find(tiles => tiles.every(tile => tile.beside(plate.center) && plate.beside(tile.center)));
+            if (layer) layer.push(plate); else layers.push([plate]);
+        }
+        layers.forEach((tiles, index) => {
+            const share = (index + 1) / (layers.length + 1);
+            for (const tile of tiles) armature.weights[tile.id] = { [joint.parent!]: round(1 - share), [joint.id]: round(share) };
+        });
+    }
+    return count;
+}
+
+/**
+ * The bone each group moves with: the deepest bone above (or at) every bone its displays are weighted to, when all of them are bound
+ * to this armature. A bone move carries the group along, so its frame, pivot and gizmo follow its displays.
+ */
+export function rigGroupBones(armature: RigArmature, members: Map<string, string[]>): Map<string, string> {
+    const parents = new Map(armature.bones.map(bone => [bone.id, bone.parent]));
+    const chain = (id: string) => {
+        const list: string[] = [];
+        for (let at: string | null | undefined = id; at && parents.has(at) && !list.includes(at); at = parents.get(at)) list.push(at);
+        return list;
+    };
+    const result = new Map<string, string>();
+    for (const [group, ids] of members) {
+        let common: string[] | undefined;
+        for (const id of ids) {
+            const weights = armature.weights[id], bones = weights ? Object.keys(weights).filter(bone => weights[bone] > 0 && parents.has(bone)) : [];
+            if (!bones.length) { common = undefined; break; }
+            for (const bone of bones) { const up = chain(bone); common = common ? common.filter(entry => up.includes(entry)) : up; }
+            if (!common.length) break;
+        }
+        if (common?.length) result.set(group, common[0]);
+    }
+    return result;
 }
 
 export function unbindRigObjects(root: Group, ids: Iterable<string>): void {
@@ -274,6 +401,8 @@ export function validateRig(value: any, objects: Set<string>): asserts value is 
         for (const bone of armature.bones) {
             if (!bone || !text(bone.name) || !vector(bone.origin) || !vector(bone.rotation) || !(bone.length >= 0 && bone.length < 1e6) || !(bone.width >= 0 && bone.width < 1e6)
                 || !Number.isSafeInteger(bone.color)) throw new Error('잘못된 본입니다.');
+            if (bone.joint !== undefined && !(bone.joint && typeof bone.joint.start === 'number' && typeof bone.joint.end === 'number'
+                && bone.joint.start >= 0 && bone.joint.end > bone.joint.start && bone.joint.end <= 180)) throw new Error('잘못된 관절 설정입니다.');
             unique(bone.id); bones.add(bone.id);
         }
         for (const point of armature.nulls) {

@@ -33,8 +33,8 @@ export function restorePanelLayout(saved: string | null, fallback: PanelLayout, 
         const ids = dockSides.flatMap(side => layout[side].flatMap(group => group.panels));
         if (new Set(ids).size !== ids.length) return fallback;
         if (!ids.includes('bone-panel')) {
-            // Layouts saved before the bone panel get it as a tab beside scene objects.
-            dockSides.flatMap(side => layout[side]).find(group => group.panels.includes('scene-objects'))?.panels.push('bone-panel');
+            // Layouts saved before the bone panel get it as a tab beside the atlas panel.
+            dockSides.flatMap(side => layout[side]).find(group => group.panels.includes('player-head-atlas'))?.panels.push('bone-panel');
             ids.push('bone-panel');
         }
         if (legacy && ids.length === panelIds.length - 1 && !ids.includes('head-painter')) {

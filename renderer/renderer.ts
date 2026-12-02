@@ -42,6 +42,7 @@ import './ui/object-properties/object-properties';
 import './ui/animation-panel';
 import './ui/bone-panel';
 import { initRigView, updateRigView } from './rig/rig-view';
+import { beginRigJointPreview, endRigJointPreview } from './rig/rig-joint-preview';
 import { bindAnimationCamera, isAnimationCameraPreview, lockAnimationCameraControls, setAnimationCameraPreview } from './animation/animation-camera';
 import { addCameraDirection, updateCameraDirection } from './animation/camera-direction';
 import { initHeadPainter, updateHeadPainter } from './ui/head-editor/head-painter';
@@ -768,7 +769,8 @@ function animate(): void {
         lockAnimationCameraControls(loadedObjectGroup);
         updateCameraDirection(loadedObjectGroup);
         const renderStartMs = performance.now();
-        renderer.render(scene, camera);
+        beginRigJointPreview(loadedObjectGroup);
+        try { renderer.render(scene, camera); } finally { endRigJointPreview(); }
         renderer.autoClear = false;
         viewHelper.render(renderer);
         renderer.autoClear = true;

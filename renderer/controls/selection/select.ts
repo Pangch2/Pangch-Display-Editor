@@ -3,7 +3,7 @@ import * as GroupUtils from '../grouping/group';
 import * as Overlay from './overlay';
 import { entityVisibleAttributeName } from '../../entity-material';
 import { getVisibleInstanceIds } from '../scene-visibility';
-import { intersectSceneInstances } from './instance-raycast';
+import { intersectSceneInstances, isHeadFaceDrawn } from './instance-raycast';
 import { matchesPointerShortcut } from '../input/shortcuts';
 import { getInstanceValue, isObjectBatch, objectBatches, objectRef, objectSlots, objectUuidAt, type ObjectBatch, type ObjectRef } from '../../scene-store/object-access';
 import type { ObjectStore } from '../../scene-store/object-store';
@@ -187,7 +187,7 @@ export function pickInstance(
     raycaster: Raycaster,
     rootGroup: Group
 ): ObjectRef | null {
-    const hit = intersectSceneInstances(raycaster, rootGroup, isInstanceRendered);
+    const hit = intersectSceneInstances(raycaster, rootGroup, isInstanceRendered, undefined, isHeadFaceDrawn);
     return isObjectBatch(hit?.object) && hit.instanceId !== undefined ? { mesh: hit.object, instanceId: hit.instanceId } : null;
 }
 

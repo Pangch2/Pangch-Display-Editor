@@ -66,6 +66,10 @@ export function* serializeProjectSteps(root: Group, selection?: ProjectSelection
         if (isCustomPivot !== undefined) object.isCustomPivot = isCustomPivot;
         Object.assign(object, objectHeadValues(root, uuid));
         if (mesh.userData.imageHeadLayer !== undefined) object.imageHeadLayer = mesh.userData.imageHeadLayer;
+        // A copied display carries its bone weights; the bones stay behind, so a paste rebinds them only where they exist.
+        const bindings = selection ? (data.rig as RigData | undefined)?.armatures.filter(armature => armature.weights[uuid])
+            .map((armature): [string, Record<string, number>] => [armature.id, { ...armature.weights[uuid] }]) : undefined;
+        if (bindings?.length) object.rigWeights = bindings;
         state.objects.push(object);
         const paintTexture = isHead ? (base.enabled ? base.base.get(uuid)?.texture : undefined) ?? getPlayerHeadTexture(uuid, data) : undefined;
         if (hasInstanceHatData(mesh)) object.hasHat = (base.enabled ? base.base.get(uuid)?.hasHat : undefined) ?? getInstanceHasHat(mesh, instanceId);
@@ -223,6 +227,11 @@ export function restoreEditorState(root: Group, state: PdeEditorState | undefine
                 [objectId(id), Object.fromEntries(Object.entries(weights).map(([bone, weight]) => [node(bone), weight]))]));
         }
         data.rig = { armatures: [...isMerge ? (data.rig as RigData | undefined)?.armatures ?? [] : [], ...armatures] } satisfies RigData;
+    }
+    for (const object of state.objects) for (const [armatureId, weights] of object.rigWeights ?? []) {
+        const armature = (data.rig as RigData | undefined)?.armatures.find(entry => entry.id === armatureId);
+        const kept = armature ? Object.entries(weights).filter(([bone]) => armature.bones.some(entry => entry.id === bone)) : [];
+        if (kept.length) armature!.weights[objectId(object.uuid)] = Object.fromEntries(kept);
     }
     importAnimation(root, state.animation, isMerge, rigIds.size ? new Map([...objectIds, ...rigIds]) : objectIds, groupIds);
     applySceneVisibility(root);

@@ -5,15 +5,15 @@ import { animationSession } from '../animation/animation-state';
 import { matchesPointerShortcut, matchesShortcut } from '../controls/input/shortcuts';
 import { evaluateMathExpression } from '../math-expression';
 import { handleExpandCollapseShortcut } from './common/expand-collapse';
-import { addRigArmature, addRigBone, addRigNull, bindRigObjects, findRigNode, removeRigNode, reparentRigNode, rigData, rigDescendants, setRigWeight, unbindRigObjects,
-    type RigArmature, type RigBone, type RigNull, type Vec3 } from '../rig/rig-data';
+import { addRigArmature, addRigBone, addRigNull, autoRigWeights, bindRigObjects, findRigNode, removeRigNode, reparentRigNode, rigBoneColors, rigData, rigDescendants,
+    setRigWeight, unbindRigObjects, type RigArmature, type RigBone, type RigNull, type Vec3 } from '../rig/rig-data';
 import { beginRigEdit, editRig, type RigEdit } from '../rig/rig-edit';
-import { isBoneMode, selectRigNode, selectedRigNode, selectedRigNodes, setBoneMode } from '../rig/rig-view';
+import { rigJointPreviewEnabled, setRigJointPreview } from '../rig/rig-joint-preview';
+import { isBoneMode, rigPickFilter, selectRigNode, selectedRigNode, selectedRigNodes, setBoneMode, setRigPickFilter, type RigPickFilter } from '../rig/rig-view';
 
 // lucide glyphs: person-standing (armature), bone, locate (null), chevron-down/right (as the scene panel's toggles).
 const icons = { armature: String.fromCodePoint(0xE21E), bone: String.fromCodePoint(0xE358), null: String.fromCodePoint(0xE1DA),
     expanded: String.fromCodePoint(0xE06D), collapsed: String.fromCodePoint(0xE06F) };
-const animationLock = '애니메이션 모드에서는 본 구조와 바인딩을 바꿀 수 없습니다. 기즈모로 본을 움직이면 현재 틱에 키가 들어갑니다.';
 /** Tree rows (armatures and bones) whose children are hidden. */
 const collapsed = new Set<string>();
 let dragged: string | undefined;
@@ -27,26 +27,36 @@ panel.insertAdjacentHTML('beforeend', `<div class="bone-panel-body">
         <button type="button" data-rig-add="null" title="IK 타깃 등에 쓰는 Null 오브젝트 (내보내지 않음)">Null</button>
         <button type="button" data-rig-remove title="선택한 항목과 그 아래를 삭제">삭제</button>
     </div>
+    <label class="bone-pick">선택 대상 <select class="pde-input" data-rig-pick title="3D 화면에서 클릭·영역 선택으로 고를 수 있는 대상">
+        <option value="all">기본 (디스플레이·본)</option><option value="displays">디스플레이만</option><option value="bones">본만</option></select></label>
+    <label class="bone-pick" title="편집 모드에서 본을 굽힌 대로 관절 조각이 틈을 메운 모습을 보여 줍니다. 화면에만 보이며, 저장·내보내기에는 모델링한 모양이 그대로 쓰입니다.">관절 미리보기 (편집 모드) <input type="checkbox" data-rig-joint-preview></label>
     <div class="bone-tree" role="tree" aria-label="본 계층"></div>
     <fieldset class="bone-properties"></fieldset>
     <section class="bone-binding" aria-label="바인딩"><strong>바인딩</strong>
         <div class="animation-actions">
-            <button type="button" data-rig-bind title="선택한 디스플레이(그룹 안 포함)를 선택한 아마추어에 연결하고 가장 가까운 본에 자동 가중치">선택 디스플레이 연결</button>
+            <button type="button" data-rig-bind title="선택한 디스플레이(그룹 안 포함)를 선택한 아마추어에 연결하고 가장 가까운 본에 가중치 1">선택 디스플레이 연결</button>
+            <button type="button" data-rig-auto title="선택한 디스플레이(그룹 안 포함)를 가장 가까운 본에 연결합니다. 관절의 한 단면을 나란히 채우는 조각에는 같은 가중치를 주고, 여러 겹이면 부모 본 쪽부터 겹마다 가중치를 고르게 나눕니다.">자동 가중치</button>
             <button type="button" data-rig-unbind>연결 해제</button>
         </div>
-        <label>가중치 <input class="pde-input" data-rig-weight type="number" min="0" max="1" step="0.05" value="1"></label>
-        <button type="button" data-rig-weight-apply title="선택한 디스플레이에 선택한 본의 가중치를 줍니다. 여러 본의 가중치는 합이 1이 되게 나눠 섞습니다.">선택 본에 적용</button>
+        <div class="bone-weights" aria-label="선택 디스플레이의 본별 가중치"></div>
         <output class="bone-binding-info"></output>
     </section>
     <p class="bone-panel-hint"></p></div>`);
 const tree = panel.querySelector<HTMLElement>('.bone-tree')!, properties = panel.querySelector<HTMLFieldSetElement>('.bone-properties')!;
 const info = panel.querySelector<HTMLOutputElement>('.bone-binding-info')!, hint = panel.querySelector<HTMLElement>('.bone-panel-hint')!;
+const weightsBox = panel.querySelector<HTMLElement>('.bone-weights')!;
+const pickSelect = panel.querySelector<HTMLSelectElement>('[data-rig-pick]')!;
+pickSelect.value = rigPickFilter();
+pickSelect.onchange = () => setRigPickFilter(pickSelect.value as RigPickFilter);
+const jointPreview = panel.querySelector<HTMLInputElement>('[data-rig-joint-preview]')!;
+jointPreview.checked = rigJointPreviewEnabled();
+jointPreview.onchange = () => setRigJointPreview(jointPreview.checked);
 const report = (error: unknown) => window.alert(error instanceof Error ? error.message : String(error));
 const animating = () => animationSession(root).enabled;
 
-/** Rig edits belong to edit mode, as in Blockbench; in animation mode the gizmo records keys instead. */
+/** Rig edits belong to edit mode, as in Blockbench; in animation mode the gizmo records keys instead (the controls are disabled there). */
 function edit(action: () => void): void {
-    if (animating()) { report(animationLock); return; }
+    if (animating()) return;
     try { editRig(root, action); } catch (error) { report(error); }
 }
 
@@ -70,34 +80,22 @@ const activeArmature = (): RigArmature | undefined => {
 panel.querySelectorAll<HTMLButtonElement>('[data-rig-add]').forEach(control => control.onclick = () => edit(() => {
     const kind = control.dataset.rigAdd, found = selectedRigNode() ? findRigNode(root, selectedRigNode()!) : undefined;
     if (kind === 'armature') { selectRigNode(addRigArmature(root).bones[0].id); return; }
-    const armature = found?.armature ?? rigData(root).armatures[0];
-    if (!armature) throw new Error('먼저 아마추어를 추가해 주세요.');
+    const armature = found?.armature ?? rigData(root).armatures[0]!;
     const parent = found?.bone?.id ?? found?.null?.parent ?? null;
     selectRigNode((kind === 'bone' ? addRigBone(root, armature.id, parent) : addRigNull(root, armature.id, parent)).id);
 }));
 panel.querySelector<HTMLButtonElement>('[data-rig-remove]')!.onclick = () => edit(() => {
-    const id = selectedRigNode();
-    if (!id) throw new Error('삭제할 항목을 선택해 주세요.');
-    removeRigNode(root, id);
+    removeRigNode(root, selectedRigNode()!);
     selectRigNode(null);
 });
 panel.querySelector<HTMLButtonElement>('[data-rig-bind]')!.onclick = () => edit(() => {
-    const armature = activeArmature(), ids = selectedDisplays();
-    if (!armature) throw new Error('먼저 아마추어를 추가해 주세요.');
-    if (!ids.length) throw new Error('연결할 디스플레이를 선택해 주세요.');
-    bindRigObjects(root, armature.id, ids);
+    bindRigObjects(root, activeArmature()!.id, selectedDisplays());
 });
 panel.querySelector<HTMLButtonElement>('[data-rig-unbind]')!.onclick = () => edit(() => {
-    const ids = selectedDisplays();
-    if (!ids.length) throw new Error('연결을 해제할 디스플레이를 선택해 주세요.');
-    unbindRigObjects(root, ids);
+    unbindRigObjects(root, selectedDisplays());
 });
-panel.querySelector<HTMLButtonElement>('[data-rig-weight-apply]')!.onclick = () => edit(() => {
-    const id = selectedRigNode(), ids = selectedDisplays();
-    if (!id || !findRigNode(root, id)?.bone) throw new Error('가중치를 줄 본을 본 패널에서 선택해 주세요.');
-    if (!setRigWeight(root, id, ids, panel.querySelector<HTMLInputElement>('[data-rig-weight]')!.valueAsNumber)) {
-        throw new Error('그 본의 아마추어에 연결된 디스플레이를 선택해 주세요.');
-    }
+panel.querySelector<HTMLButtonElement>('[data-rig-auto]')!.onclick = () => edit(() => {
+    autoRigWeights(root, activeArmature()!.id, selectedDisplays());
 });
 
 /** A bone or null may move under a bone of its armature, or to the armature's top, but never under itself. */
@@ -191,7 +189,7 @@ function field(label: string, value: string | number, apply: (value: string) => 
     if (type === 'number') input.title = '수식 입력 가능: +, -, *, /, 괄호, pi, sin/cos/tan(라디안) · ↑↓로 1씩 증감 (Enter로 적용)';
     let session: RigEdit | undefined, last = String(value);
     const run = (text: string) => {
-        if (animating()) { report(animationLock); return; }
+        if (animating()) return;
         session ??= beginRigEdit(root);
         // The apply functions check before they change anything, so a refused value leaves the rig as it was.
         try { apply(text); last = text; } catch (error) { input.value = last; report(error); return; }
@@ -263,6 +261,15 @@ function renderProperties(): void {
         }), vectorFields('회전', bone.rotation, next => { bone.rotation = next; }),
         field('길이', Number(bone.length.toFixed(6)), text => { if (Number(text) < 0) throw new Error('길이는 0 이상이어야 합니다.'); bone.length = Number(text); }),
         field('폭', Number(bone.width.toFixed(6)), text => { if (Number(text) < 0) throw new Error('폭은 0 이상이어야 합니다.'); bone.width = Number(text); }));
+        if (bone.parent) {
+            const toggle = document.createElement('label'), box = document.createElement('input');
+            toggle.textContent = '관절';
+            toggle.title = '이 본과 부모 본에만 가중치가 나뉜 디스플레이를 관절 조각으로: 굽힌 만큼 비스듬히 늘어나(시어) 위팔이 끝나는 바깥 모서리와 아래팔이 시작하는 바깥 모서리를 이어 굽은 틈을 메웁니다. 가중치 비율이 다른 관절 조각을 같은 자리에 여러 장 두면 굽힘을 나눠 맡아 둥글어집니다. 조각은 이 본의 원점(관절)을 가운데로 둔 얇은 판으로, 이 본의 회전이 0(부모와 일직선)일 때 모양으로 모델링하세요.';
+            box.type = 'checkbox'; box.checked = !!bone.joint;
+            box.onchange = () => edit(() => { if (box.checked) bone.joint = { start: 15, end: 45 }; else delete bone.joint; });
+            toggle.append(box);
+            children.push(toggle);
+        }
     }
     if (found.null) {
         const point = found.null, bones = found.armature.bones;
@@ -277,14 +284,60 @@ function renderProperties(): void {
 
 function renderBinding(): void {
     const armature = activeArmature(), ids = selectedDisplays();
-    const bones = new Map(armature?.bones.map(bone => [bone.id, bone.name]));
-    const bound = armature ? Object.keys(armature.weights).length : 0;
+    const bound = armature ? Object.keys(armature.weights).length : 0, chosen = armature ? ids.filter(id => armature.weights[id]).length : 0;
     const lines = [armature ? `${armature.name}: 디스플레이 ${bound}개 연결` : '아마추어 없음'];
-    if (armature && ids.length === 1) {
-        const weights = armature.weights[ids[0]];
-        lines.push(weights ? `선택 디스플레이: ${Object.entries(weights).map(([bone, weight]) => `${bones.get(bone) ?? '?'} ${weight}`).join(', ') || '가중치 없음'}` : '선택 디스플레이: 연결 안 됨');
-    } else if (ids.length > 1) lines.push(`선택 디스플레이 ${ids.length}개`);
+    if (ids.length) lines.push(`선택 디스플레이 ${ids.length}개 중 ${chosen}개 연결`);
     info.value = lines.join(' · ');
+}
+
+/**
+ * The selected displays' weights, one row per bone any of them has: editing a value sets it on all of them (0 or × removes it), a row
+ * shows "여러 값" where they differ and, when all have the same weights, the share each bone gets once weights are normalized.
+ */
+function renderWeights(): void {
+    const armature = activeArmature(), ids = armature ? selectedDisplays().filter(id => armature.weights[id]) : [];
+    if (!armature || !ids.length) { weightsBox.replaceChildren(); return; }
+    const used = armature.bones.filter(bone => ids.some(id => armature.weights[id][bone.id] > 0));
+    const first = JSON.stringify(armature.weights[ids[0]]), alike = ids.every(id => JSON.stringify(armature.weights[id]) === first);
+    const sum = alike ? Object.values(armature.weights[ids[0]]).reduce((total, weight) => total + weight, 0) : 0;
+    const rows = used.map(bone => {
+        const values = ids.map(id => armature.weights[id][bone.id] ?? 0), same = values.every(value => value === values[0]);
+        const row = document.createElement('div'), swatch = document.createElement('span'), name = document.createElement('span');
+        const input = document.createElement('input'), share = document.createElement('span'), remove = document.createElement('button');
+        row.className = 'bone-weight';
+        swatch.className = 'bone-weight-swatch';
+        swatch.style.background = `#${rigBoneColors[bone.color % rigBoneColors.length].toString(16).padStart(6, '0')}`;
+        name.className = 'bone-weight-name'; name.textContent = bone.name; name.title = bone.name;
+        Object.assign(input, { className: 'pde-input', type: 'number', min: '0', max: '1', step: '0.05', disabled: animating(),
+            value: same ? String(values[0]) : '', placeholder: same ? '' : '여러 값', title: '0~1, Enter로 적용 (0은 지우기)' });
+        input.setAttribute('aria-label', `${bone.name} 가중치`);
+        input.onchange = () => edit(() => setRigWeight(root, bone.id, ids, input.valueAsNumber));
+        share.textContent = sum && same ? `${Math.round(values[0] / sum * 100)}%` : '';
+        Object.assign(remove, { type: 'button', textContent: '×', title: `${bone.name} 가중치 지우기`, disabled: animating() });
+        remove.onclick = () => edit(() => setRigWeight(root, bone.id, ids, 0));
+        row.append(swatch, name, input, share, remove);
+        return row;
+    });
+    const add = document.createElement('select');
+    Object.assign(add, { className: 'pde-input', disabled: animating(), title: '고른 본에 가중치 1을 더합니다' });
+    add.append(new Option('본 추가…', ''), ...armature.bones.filter(bone => !used.includes(bone)).map(bone => new Option(bone.name, bone.id)));
+    add.onchange = () => { if (add.value) edit(() => setRigWeight(root, add.value, ids, 1)); };
+    weightsBox.replaceChildren(...rows, add);
+}
+// A field being typed in keeps its text until focus leaves the table.
+weightsBox.addEventListener('focusout', event => { if (!weightsBox.contains(event.relatedTarget as Node | null)) renderWeights(); });
+
+/** A button is enabled only when it can act; the user guide lists the conditions. */
+function syncButtons(): void {
+    const id = selectedRigNode(), found = id ? findRigNode(root, id) : undefined, ids = selectedDisplays(), armatures = rigData(root).armatures;
+    const enable = (selector: string, can: boolean) => { panel.querySelector<HTMLButtonElement>(selector)!.disabled = animating() || !can; };
+    enable('[data-rig-add="armature"]', true);
+    enable('[data-rig-add="bone"]', armatures.length > 0);
+    enable('[data-rig-add="null"]', armatures.length > 0);
+    enable('[data-rig-remove]', !!found);
+    enable('[data-rig-bind]', !!activeArmature()?.bones.length && ids.length > 0);
+    enable('[data-rig-unbind]', ids.some(display => armatures.some(armature => armature.weights[display])));
+    enable('[data-rig-auto]', !!activeArmature()?.bones.length && ids.length > 0);
 }
 
 function sync(): void {
@@ -298,10 +351,11 @@ function sync(): void {
     hint.textContent = animating()
         ? '본·Null을 선택해 기즈모(이동·회전·스케일)로 움직이면 현재 틱에 키가 들어갑니다. 연결된 디스플레이는 가중치대로 따라갑니다.'
         : '뷰포트나 목록에서 본을 골라 기즈모로 원점·회전을, 크기 도구(S)로 길이·폭을 정합니다. 디스플레이를 선택하고 연결하면 가장 가까운 본에 묶입니다.';
-    panel.querySelectorAll<HTMLButtonElement>('[data-rig-add], [data-rig-remove], [data-rig-bind], [data-rig-unbind], [data-rig-weight-apply]').forEach(control => { control.disabled = animating(); });
+    syncButtons();
     renderTree(); renderBinding();
     // A focused field keeps its text (and undo session) until it blurs.
     if (!properties.contains(document.activeElement)) renderProperties();
+    if (!weightsBox.contains(document.activeElement)) renderWeights();
 }
 
 button.onclick = () => setBoneMode(!isBoneMode());
@@ -323,6 +377,8 @@ window.addEventListener('keydown', event => {
         return ids.length > 0;
     });
 });
+// The property fields follow a gizmo drag live; the rest of the panel updates when it commits.
+window.addEventListener('pde:rig-dragged', () => { if (!panel.hidden && !properties.contains(document.activeElement)) renderProperties(); });
 for (const name of ['pde:bone-mode-changed', 'pde:rig-changed', 'pde:rig-selection-changed', 'pde:animation-mode-changed', 'pde:history-restored', 'pde:selection-changed', 'pde:active-project-changed']) {
     window.addEventListener(name, sync);
 }

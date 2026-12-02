@@ -1,7 +1,8 @@
-import { Matrix4, type Group } from 'three/webgpu';
+import { Matrix4, Quaternion, Vector3, type Group } from 'three/webgpu';
+import { getAllGroupChildren, getGroups, getGroupWorldMatrix, normalizePivotToVector3, shouldUseGroupPivot } from '../controls/grouping/group';
 import { applyTransformHistoryState, captureTransformState, recordStateChange, refreshHistory } from '../controls/undo-redo/scene-history';
 import { getInstanceMatrix, invalidateBatchBounds, objectRef, objectSlots, setInstanceMatrix, type ObjectBatch } from '../scene-store/object-access';
-import { captureRig, restoreRig, rigData, rigRestWorlds } from './rig-data';
+import { captureRig, restoreRig, rigData, rigGroupBones, rigJointBone, rigRestWorlds } from './rig-data';
 
 export function rigChanged(): void { window.dispatchEvent(new Event('pde:rig-changed')); }
 
@@ -9,14 +10,20 @@ const nearIdentity = (matrix: Matrix4) => matrix.elements.every((value, index) =
 
 /**
  * Starts an edit-mode rig change. follow() carries bound displays along their bones' rest moves, blended by weight like the skin
- * (in Blockbench a bone moved in edit mode carries its mesh); commit() records the rig and those displays as one undo step.
+ * (in Blockbench a bone moved in edit mode carries its mesh), and groups with the bone all their displays share (rigGroupBones);
+ * commit() records the rig, those displays and groups as one undo step.
  */
 export function beginRigEdit(root: Group) {
     const before = captureRig(root);
     const bound = [...new Set(before.armatures.flatMap(armature => Object.keys(armature.weights)))];
-    const transform = bound.length ? captureTransformState(root, objectSlots(root, bound), []) : undefined;
+    const groups = getGroups(root), members = new Map([...groups.keys()].map(id => [id, getAllGroupChildren(root, id).map(child => child.id)]));
+    const followers = new Map(before.armatures.map(armature => [armature.id, rigGroupBones(armature, members)]));
+    const groupIds = [...followers.values()].flatMap(entry => [...entry.keys()]);
+    const groupStarts = new Map(groupIds.map(id => { const group = groups.get(id)!;
+        return [id, { matrix: getGroupWorldMatrix(group), pivot: shouldUseGroupPivot(group) ? normalizePivotToVector3(group.pivot) : null }]; }));
+    const transform = bound.length ? captureTransformState(root, objectSlots(root, bound), groupIds) : undefined;
     const rests = new Map(before.armatures.map(armature => [armature.id, rigRestWorlds(armature)]));
-    const starts = new Map<string, Matrix4>(), moved = new Set<string>();
+    const starts = new Map<string, Matrix4>(), moved = new Set<string>(), movedGroups = new Set<string>();
     for (const id of bound) {
         const ref = objectRef(root, id);
         if (ref) starts.set(id, getInstanceMatrix(ref.mesh, ref.instanceId, new Matrix4()));
@@ -36,7 +43,9 @@ export function beginRigEdit(root: Group) {
                 if (!start || !ref) continue;
                 blend.elements.fill(0);
                 let sum = 0;
-                for (const [bone, weight] of Object.entries(weights)) {
+                // A joint piece rides with the parent bone only: blending two rest turns would shrink it a little on every edit.
+                const joint = rigJointBone(armature, weights);
+                for (const [bone, weight] of joint ? [[joint.parent!, 1] as const] : Object.entries(weights)) {
                     const move = weight > 0 ? moves.get(bone) : undefined;
                     if (!move) continue;
                     for (let index = 0; index < 16; index++) blend.elements[index] += move.elements[index] * weight;
@@ -50,13 +59,21 @@ export function beginRigEdit(root: Group) {
                 setInstanceMatrix(ref.mesh, ref.instanceId, toBatch.clone().multiply(blend).multiply(toBatch.invert()).multiply(start));
                 batches.add(ref.mesh);
             }
+            for (const [id, bone] of followers.get(armature.id) ?? []) {
+                const start = groupStarts.get(id), group = groups.get(id), move = moves.get(bone);
+                if (!start || !group || !move || nearIdentity(move) && !movedGroups.has(id)) continue;
+                movedGroups.add(id);
+                group.matrix = move.clone().multiply(start.matrix);
+                group.matrix.decompose(group.position ??= new Vector3(), group.quaternion ??= new Quaternion(), group.scale ??= new Vector3());
+                if (start.pivot) group.pivot = start.pivot.clone().applyMatrix4(move);
+            }
         }
         batches.forEach(invalidateBatchBounds);
     };
     const commit = (): void => {
         const after = captureRig(root);
         if (JSON.stringify(after) === JSON.stringify(before)) return;
-        const afterTransform = moved.size ? captureTransformState(root, objectSlots(root, bound), []) : undefined;
+        const afterTransform = moved.size || movedGroups.size ? captureTransformState(root, objectSlots(root, bound), groupIds) : undefined;
         recordStateChange({
             before: { rig: before, transform: afterTransform && transform },
             after: { rig: after, transform: afterTransform },

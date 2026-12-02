@@ -789,6 +789,8 @@ function writePoints(selectedVertexKeys: Set<string>): void {
     });
 }
 
+const _TMP_PACKED_BOX = new Float32Array(16);
+
 export function updateSelectionOverlayObject(mesh: ObjectBatch, instanceId: number): void {
     const index = (selectionOverlay?.userData['objectIndexes'] as Map<string, number> | undefined)
         ?.get(`${mesh.uuid}:${instanceId}`);
@@ -802,8 +804,13 @@ export function updateSelectionOverlayObject(mesh: ObjectBatch, instanceId: numb
     _TMP_MAT4_C.makeTranslation(_TMP_VEC3_A.x, _TMP_VEC3_A.y, _TMP_VEC3_A.z)
         .scale(_TMP_VEC3_B)
         .premultiply(_TMP_MAT4_A);
-    _TMP_MAT4_C.toArray(selectionOverlay.instances!.array, index * 16);
-    markBoxes(index, 1);
+    const values = selectionOverlay.instances!.array as Float32Array;
+    _TMP_MAT4_C.toArray(_TMP_PACKED_BOX);
+    // Unchanged boxes skip the upload: the joint preview calls this every frame.
+    if (_TMP_PACKED_BOX.some((value, component) => value !== values[index * 16 + component])) {
+        values.set(_TMP_PACKED_BOX, index * 16);
+        markBoxes(index, 1);
+    }
 
     const item = (selectionOverlay.userData['items'] as OverlayItem[])[index];
     item.matrix.copy(_TMP_MAT4_C);

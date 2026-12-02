@@ -8,7 +8,7 @@ import { OverlayBatch } from '../gpu-draw/overlay-batch';
 import { recordStateChange, refreshHistory } from '../controls/undo-redo/scene-history';
 import { animationSession, captureAnimationSnapshot, previewAnimation, recordAnimationTransform, restoreAnimationSnapshot, type AnimationSnapshot } from '../animation/animation-state';
 import { copyRigNodes, findRigNode, pasteRigNodes, removeRigNode, rigBoneColors, rigDescendants, rigRestWorlds, setRigRestWorld,
-    type RigArmature, type RigClip, type RigData } from './rig-data';
+    type RigArmature, type RigBone, type RigClip, type RigData } from './rig-data';
 import { beginRigEdit, editRig, type RigEdit } from './rig-edit';
 
 let boneMode = false;
@@ -19,6 +19,11 @@ let clipboard: RigClip | undefined;
 let view: { root: Group; renderer: Renderer; getCamera: () => Camera; controls: TransformControls; editor: TransformControls; proxy: Object3D; lines: OverlayBatch; signature: string } | undefined;
 
 export const isBoneMode = () => boneMode;
+/** What a viewport click or box select in bone mode may pick: both (the default), only displays, or only bones and nulls. */
+export type RigPickFilter = 'all' | 'displays' | 'bones';
+let pickFilter: RigPickFilter = 'all';
+export const rigPickFilter = () => pickFilter;
+export function setRigPickFilter(filter: RigPickFilter): void { pickFilter = filter; }
 export const selectedRigNode = (): string | null => selection[selection.length - 1] ?? null;
 export const selectedRigNodes = (): readonly string[] => selection;
 
@@ -140,6 +145,8 @@ function posedWorlds(root: Group): Map<string, Matrix4> {
 }
 
 const animating = () => !!view && animationSession(view.root).enabled;
+// Not pde:rig-changed: that resyncs the gizmo, which would reset the proxy mid-drag.
+const rigDragged = () => window.dispatchEvent(new Event('pde:rig-dragged'));
 
 function syncGizmo(): void {
     if (!view) return;
@@ -157,7 +164,11 @@ function syncGizmo(): void {
     if (view.controls.object !== view.proxy) view.controls.attach(view.proxy);
 }
 
-const tip = new Vector3(), corner = new Vector3();
+/** Blockbench draws a bone as an octahedron, widest near its origin: the four corners of that widest ring. */
+const boneRing = (bone: RigBone, world: Matrix4) => [[1, 0], [0, 1], [-1, 0], [0, -1]]
+    .map(([x, z]) => new Vector3(x * bone.width / 2, bone.length * .15, z * bone.width / 2).applyMatrix4(world));
+
+const tip = new Vector3();
 function rebuildLines(): void {
     const { root, lines } = view!;
     const armatures = rigOf(root);
@@ -176,8 +187,7 @@ function rebuildLines(): void {
             const world = worlds.get(bone.id)!, color = chosen.has(bone.id) ? 0xffffff : rigBoneColors[bone.color % rigBoneColors.length];
             const origin = new Vector3().applyMatrix4(world);
             tip.set(0, bone.length, 0).applyMatrix4(world);
-            // Blockbench draws a bone as an octahedron, widest near its origin.
-            const ring = [[1, 0], [0, 1], [-1, 0], [0, -1]].map(([x, z]) => corner.set(x * bone.width / 2, bone.length * .15, z * bone.width / 2).applyMatrix4(world).clone());
+            const ring = boneRing(bone, world);
             ring.forEach((point, index) => { segment(origin, point, color); segment(point, tip, color); segment(point, ring[(index + 1) % 4], color); });
         }
         for (const point of armature.nulls) {
@@ -209,21 +219,34 @@ function projector(): (point: Vector3) => Point | undefined {
     };
 }
 
-/** The bone or null drawn nearest the pointer, within a few pixels. */
+const cross = (o: Point, a: Point, b: Point) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+/** Inside or on a non-degenerate triangle. */
+const inTriangle = (p: Point, a: Point, b: Point, c: Point) => {
+    if (!cross(a, b, c)) return false;
+    const signs = [cross(a, b, p), cross(b, c, p), cross(c, a, p)];
+    return !(signs.some(value => value < 0) && signs.some(value => value > 0));
+};
+
+/** The bone or null drawn nearest the pointer, within a few pixels; with bones only, anywhere on a bone's drawn body too. */
 function pick(event: PointerEvent): string | undefined {
-    const screen = projector(), worlds = posedWorlds(view!.root);
-    let best: string | undefined, distance = 8;
-    const consider = (id: string, a?: Point, b = a) => {
+    const screen = projector(), worlds = posedWorlds(view!.root), pointer = { x: event.clientX, y: event.clientY };
+    let best: string | undefined, distance = Infinity;
+    const consider = (id: string, a?: Point, b = a, body = false) => {
         if (!a || !b) return;
         const dx = b.x - a.x, dy = b.y - a.y, length = dx * dx + dy * dy;
-        const amount = length ? Math.min(1, Math.max(0, ((event.clientX - a.x) * dx + (event.clientY - a.y) * dy) / length)) : 0;
-        const value = Math.hypot(event.clientX - a.x - dx * amount, event.clientY - a.y - dy * amount);
-        if (value < distance) { distance = value; best = id; }
+        const amount = length ? Math.min(1, Math.max(0, ((pointer.x - a.x) * dx + (pointer.y - a.y) * dy) / length)) : 0;
+        const value = Math.hypot(pointer.x - a.x - dx * amount, pointer.y - a.y - dy * amount);
+        // Overlapping bodies go to the bone whose axis is nearest.
+        if (value < distance && (value < 8 || body)) { distance = value; best = id; }
     };
     for (const armature of rigOf(view!.root)) {
         for (const bone of armature.bones) {
-            const world = worlds.get(bone.id)!;
-            consider(bone.id, screen(new Vector3().applyMatrix4(world)), screen(new Vector3(0, bone.length, 0).applyMatrix4(world)));
+            const world = worlds.get(bone.id)!, origin = screen(new Vector3().applyMatrix4(world)), end = screen(new Vector3(0, bone.length, 0).applyMatrix4(world));
+            const ring = pickFilter === 'bones' ? boneRing(bone, world).map(screen) : [];
+            // The octahedron's faces: each ring edge to the origin and to the tip.
+            const body = !!origin && !!end && ring.length > 0 && ring.every(Boolean)
+                && ring.some((point, index) => [origin, end].some(apex => inTriangle(pointer, apex, point!, ring[(index + 1) % 4]!)));
+            consider(bone.id, origin, end, body);
         }
         for (const point of armature.nulls) consider(point.id, screen(new Vector3().applyMatrix4(worlds.get(point.id)!)));
     }
@@ -290,6 +313,7 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
                 bone.length = Math.max(0, snap(size.length * Math.abs(factor.y), size.length, scaleStep, values.align));
                 bone.width = Math.max(0, snap(size.width * across, size.width, scaleStep, values.align));
             }
+            rigDragged();
             return;
         }
         if (controls.mode === 'scale') for (const key of ['x', 'y', 'z'] as const) proxy.scale[key] = snap(proxy.scale[key], drag.scale[key], scaleStep, values.align);
@@ -300,6 +324,7 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
             const armature = findRigNode(root, anchor)!.armature, delta = world.clone().multiply(rigRestWorlds(armature).get(anchor)!.clone().invert());
             for (const [owner, ids] of selectedTops()) for (const id of ids) setRigRestWorld(owner, id, delta.clone().multiply(rigRestWorlds(owner).get(id)!));
             drag.edit.follow();
+            rigDragged();
             return;
         }
         // Each move keys again from the drag's start, so bound displays follow live and the skin is never keyed into them.
@@ -326,7 +351,7 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
     });
 
     // Capture on the canvas parent runs before the editor's own pointer handlers on the canvas.
-    let press: (Point & { hit?: string; box: boolean; toggle: boolean }) | undefined;
+    let press: (Point & { hit?: string; box: boolean; free: boolean; toggle: boolean }) | undefined;
     renderer.domElement.parentElement!.addEventListener('pointerdown', event => {
         delete renderer.domElement.dataset.rigPointer;
         press = undefined;
@@ -338,10 +363,11 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
         if (controls.object && controls.axis) { renderer.domElement.dataset.rigPointer = 'gizmo'; return; }
         const box = matchesPointerShortcut(event, 'boxSelect');
         // The editor's gizmo handles, box select and vertex mode keep their presses, though bones are drawn over them.
-        const hit = editor.axis === null && !isVertexMode() && !box ? pick(event) : undefined;
-        // A press on a bone is not the editor's selection click, but dragging from it still orbits the camera.
-        if (hit) renderer.domElement.dataset.rigPointer = 'bone';
-        press = { x: event.clientX, y: event.clientY, hit, box, toggle: matchesPointerShortcut(event, 'multiSelect') };
+        const free = editor.axis === null && !isVertexMode() && !box;
+        const hit = free && pickFilter !== 'displays' ? pick(event) : undefined;
+        // A press on a bone (or, with bones only, anywhere) is not the editor's selection click, but dragging from it still orbits the camera.
+        if (hit || (free && pickFilter === 'bones')) renderer.domElement.dataset.rigPointer = 'bone';
+        press = { x: event.clientX, y: event.clientY, hit, box, free, toggle: matchesPointerShortcut(event, 'multiSelect') };
     }, { capture: true });
     // Runs after the editor's own click and box selection on the canvas.
     window.addEventListener('pointerup', event => {
@@ -350,10 +376,20 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
         press = undefined;
         if (!started) return;
         if (Math.hypot(event.clientX - started.x, event.clientY - started.y) > 5) {
-            if (started.box && !isVertexMode()) boxSelect(started, event);
+            if (started.box && !isVertexMode() && pickFilter !== 'displays') {
+                boxSelect(started, event);
+                // Bones only: the editor's marquee (kept for its rectangle) picked displays too; drop them.
+                if (pickFilter === 'bones') { (root.userData.resetSelection as (() => void) | undefined)?.(); objectsSelected = false; syncGizmo(); }
+            }
             return;
         }
         if (started.hit) selectRigNode(started.hit, started.toggle);
+        else if (!started.toggle && started.free && pickFilter === 'bones') {
+            // Bones only kept this click from the editor, so its deselect of displays happens here.
+            (root.userData.resetSelection as (() => void) | undefined)?.();
+            objectsSelected = false;
+            selectRigNode(null);
+        }
         // A click that left nothing selected releases the bones too.
         else if (!started.toggle && selection.length && !objectsSelected) selectRigNode(null);
     });

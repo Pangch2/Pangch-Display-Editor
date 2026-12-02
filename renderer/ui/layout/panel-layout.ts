@@ -30,10 +30,11 @@ const oldOrder: PanelId[] = localStorage.getItem('project-details-first') === 't
     ? ['project-details', 'scene-objects']
     : ['scene-objects', 'project-details'];
 oldOrder.splice(oldOrder.indexOf('project-details') + Number(headPainterAfterDetails), 0, 'head-painter');
-const oldGroups = oldOrder.map((id): PanelGroup => id === 'scene-objects' ? { panels: [id, 'bone-panel'], activePanelId: id } : singlePanelGroup(id));
+const oldGroups = oldOrder.map(singlePanelGroup);
+const atlasGroup: PanelGroup = { panels: ['player-head-atlas', 'bone-panel'], activePanelId: 'player-head-atlas' };
 const fallbackLayout: PanelLayout = oldSide === 'left'
-    ? { version: 2, left: [singlePanelGroup('player-head-atlas'), ...oldGroups], right: [] }
-    : { version: 2, left: [singlePanelGroup('player-head-atlas')], right: oldGroups };
+    ? { version: 2, left: [atlasGroup, ...oldGroups], right: [] }
+    : { version: 2, left: [atlasGroup], right: oldGroups };
 let layout = restorePanelLayout(localStorage.getItem('panel-layout'), fallbackLayout, headPainterAfterDetails);
 
 function applyLayout(): void {

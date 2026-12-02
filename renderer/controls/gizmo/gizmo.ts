@@ -1,4 +1,5 @@
 import { setupGizmo } from './gizmo-setup';
+import { isRigJointLocked, rigJointLockEvents } from '../../rig/rig-joint-preview';
 import { readGizmoDragValues } from './drag-values';
 import { assertAnimationParentsInvertible, renderModelTransform } from '../../animation/animation-state';
 import type { GizmoLines, GizmoMaterial, GizmoPlaneDirection, GizmoPlaneName, GizmoPlanes } from './gizmo-setup';
@@ -1011,7 +1012,7 @@ function updateHelperPosition(): void {
     }
 
     selectionHelper!.updateMatrixWorld();
-    if (!isVertexMode) {
+    if (!isVertexMode && !isRigJointLocked(loadedObjectGroup, currentSelection.objects)) {
         transformControls!.attach(selectionHelper!);
     } else {
         transformControls!.detach();
@@ -1731,6 +1732,8 @@ export function initGizmo({
             transformControls.dragging = false;
         }
     });
+    // A joint piece's gizmo comes and goes with the joint preview.
+    for (const event of rigJointLockEvents) window.addEventListener(event, () => { if (!transformControls?.dragging) updateHelperPosition(); });
     let lastAnimationPreviewRevision: number | undefined;
     for (const event of ['pde:selection-changed', 'pde:scene-updated', 'pde:history-restored', 'pde:camera-changed']) {
         window.addEventListener(event, () => { lastAnimationPreviewRevision = undefined; });

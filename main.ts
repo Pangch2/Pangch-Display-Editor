@@ -516,14 +516,18 @@ function createWindow() {
     if (event.sender !== win.webContents) return;
     try { projectFiles.setActiveProject(id); } catch (error) { console.error(error); }
   });
+  ipcMain.on('remember-project-save-path', (event, id: string, filePath: string, name: string) => {
+    if (event.sender === win.webContents && typeof id === 'string') projectFiles.rememberProject(id, filePath, name);
+  });
   ipcMain.on('forget-project-save-path', (event, id: string) => {
     if (event.sender === win.webContents && typeof id === 'string') projectFiles.forgetProject(id);
   });
   ipcMain.handle('save-project', (event, id: string, name: string, data: Uint8Array, saveAs = false) => {
     if (event.sender !== win.webContents) return { success: false, error: 'Invalid project save sender' };
-    return projectFiles.save(id, name, data, async defaultName => {
+    return projectFiles.save(id, name, data, async (defaultName, directory) => {
       const result = await dialog.showSaveDialog(win, {
-        title: saveAs ? 'PDE 프로젝트 다른 이름으로 저장' : 'PDE 프로젝트 저장', defaultPath: `${defaultName}.pde`,
+        title: saveAs ? 'PDE 프로젝트 다른 이름으로 저장' : 'PDE 프로젝트 저장',
+        defaultPath: directory ? path.join(directory, `${defaultName}.pde`) : `${defaultName}.pde`,
         filters: [{ name: 'PDE 프로젝트', extensions: ['pde'] }]
       });
       return result.canceled ? undefined : result.filePath;

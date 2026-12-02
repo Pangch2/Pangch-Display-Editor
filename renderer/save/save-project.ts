@@ -2,6 +2,8 @@ import { loadedObjectGroup } from '../load-project/display/display-instancing';
 import { encodePdeProject } from './pde-format';
 import { serializeProject } from './project-state';
 import { commitFocusedProjectEdit, flushProjectEdits } from './pending-edits';
+import { markProjectSaved } from './save-state';
+import { historyHead } from '../controls/undo-redo/undo-redo';
 
 let activeProjectId: string | undefined;
 let projectRevision = 0;
@@ -23,8 +25,10 @@ export async function saveProject(saveAs = false): Promise<boolean> {
         await flushProjectEdits();
         if (revision !== projectRevision) return false;
         const project = serializeProject(loadedObjectGroup);
+        const head = historyHead(id);
         const result = await window.ipcApi.saveProject(id, project.name, encodePdeProject(project), saveAs);
         if (!result.success && !result.canceled) throw new Error(result.error ?? '파일을 저장할 수 없습니다.');
+        if (result.success) markProjectSaved(id, head);
         return result.success && revision === projectRevision;
     } catch (error) {
         window.alert(`프로젝트 저장 실패: ${error instanceof Error ? error.message : String(error)}`);

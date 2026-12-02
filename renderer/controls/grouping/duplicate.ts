@@ -14,6 +14,7 @@ const getDisplayType = Overlay.getDisplayType;
 
 import { animationCameraObject } from '../../animation/animation-camera';
 import { cloneAnimationTarget } from '../../animation/animation-state';
+import { copyRigBinding } from '../../rig/rig-data';
 
 interface SceneOrderEntry {
     type: 'group' | 'object';
@@ -149,6 +150,7 @@ function registerClone(
     setObjectIsCustomPivot(loadedObjectGroup, targetUuid, objectIsCustomPivot(loadedObjectGroup, sourceUuid));
 
     cloneAnimationTarget(loadedObjectGroup, sourceUuid, targetUuid, targetGroupId);
+    copyRigBinding(loadedObjectGroup, sourceUuid, targetUuid);
 
     return targetUuid;
 }

@@ -16,6 +16,8 @@ export type ObjectEditorState = {
     headLayerVisible?: number;
     hasHat?: boolean;
     imageHeadLayer?: 0 | 1;
+    /** Copied displays only: [armature id, bone id → weight]; a paste rebinds them where that armature has those bones. */
+    rigWeights?: [string, Record<string, number>][];
 };
 export type GroupEditorState = {
     id: string;
@@ -107,7 +109,7 @@ const globalBrightnessDefaults = { enabled: false, ...brightnessDefaults };
 const objectDefaults = { uvFlip: [0, 0], knifeUvScale: [1, 1, 1], knifeUvOffset: [0, 0, 0], headLayerVisible: 1 };
 const groupDefaults = { position: [0, 0, 0], quaternion: [0, 0, 0, 1], scale: [1, 1, 1], isCustomPivot: false };
 const stateDefaults = { objects: [], groups: [], hiddenObjectIds: [], hiddenGroupIds: [], objectMirrorPairs: [], groupMirrorPairs: [], mirrorPlanes: [] };
-const objectEditorKeys = ['label', 'pivot', 'customPivot', 'isCustomPivot', ...Object.keys(objectDefaults), 'hasHat', 'imageHeadLayer'];
+const objectEditorKeys = ['label', 'pivot', 'customPivot', 'isCustomPivot', ...Object.keys(objectDefaults), 'hasHat', 'imageHeadLayer', 'rigWeights'];
 const groupEditorKeys = [...Object.keys(groupDefaults), 'matrix', 'pivot'];
 // Versions 3/4/5 share fixed defaults even if the editor's new-object defaults change.
 const textDefaults: Required<TextDisplayOptions> = {
@@ -309,7 +311,9 @@ export function* validatePdeProjectSteps(project: any): Generator<void, void> {
         if ((object.label !== undefined && !string(object.label)) || (object.uvFlip !== undefined && !vector(object.uvFlip, 2))
             || (object.headLayerVisible !== undefined && !alpha(object.headLayerVisible))
             || (object.hasHat !== undefined && !boolean(object.hasHat)) || (object.isCustomPivot !== undefined && !boolean(object.isCustomPivot))
-            || (object.imageHeadLayer !== undefined && ![0, 1].includes(object.imageHeadLayer))) throw new Error('잘못된 PDE 오브젝트 편집 값입니다.');
+            || (object.imageHeadLayer !== undefined && ![0, 1].includes(object.imageHeadLayer))
+            || (object.rigWeights !== undefined && !(Array.isArray(object.rigWeights) && object.rigWeights.every(entry => Array.isArray(entry) && entry.length === 2
+                && string(entry[0]) && record(entry[1]) && Object.values(entry[1]).every(alpha))))) throw new Error('잘못된 PDE 오브젝트 편집 값입니다.');
         if (++work % stepSize === 0) yield;
     }
     const seenGroups = new Set<string>();

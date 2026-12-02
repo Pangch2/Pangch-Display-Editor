@@ -598,6 +598,11 @@
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
+/* Joint pieces under the joint preview: values shown, editing off. */
+.object-property-locked {
+  opacity: 0.5;
+}
+
 .object-metadata-row {
   position: relative;
   display: grid;

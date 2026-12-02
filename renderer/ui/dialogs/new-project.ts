@@ -1,8 +1,16 @@
 import { getActiveProjectId, replaceProject } from '../../load-project/pbde/upload-pbde';
 import { saveProject } from '../../save/save-project';
+import { isProjectDirty } from '../../save/save-state';
 import { openWithAnimation, closeWithAnimation } from '../common/ui-open-close.js';
 
 export function openNewProjectDialog(): void {
+    const projectId = getActiveProjectId();
+    if (!projectId || !isProjectDirty(projectId)) return replaceProject();
+    openUnsavedChangesDialog('정말 새 프로젝트를 생성하시겠습니까?', replaceProject);
+}
+
+/** Save / discard prompt for the active project; proceed runs only if that project is still active. */
+export function openUnsavedChangesDialog(title: string, proceed: () => void): void {
     if (document.getElementById('new-project-dialog')) return;
     const projectId = getActiveProjectId();
     const dialog = document.createElement('dialog');
@@ -11,12 +19,13 @@ export function openNewProjectDialog(): void {
     dialog.setAttribute('aria-labelledby', 'new-project-title');
     dialog.setAttribute('aria-describedby', 'new-project-warning');
     dialog.innerHTML = `
-        <h2 id="new-project-title">정말 새 프로젝트를 생성하시겠습니까?</h2>
+        <h2 id="new-project-title"></h2>
         <footer>
             <button type="button" class="project-ui-button" data-save autofocus>저장</button>
             <button type="button" class="project-ui-button" data-discard>저장하지 않기</button>
         </footer>
         <p id="new-project-warning">주의: 저장하지 않으면 현재 작업을 되돌릴 수 없습니다.</p>`;
+    dialog.querySelector('h2')!.textContent = title;
     const buttons = [...dialog.querySelectorAll<HTMLButtonElement>('button')];
     let busy = false;
     const close = async () => {
@@ -35,7 +44,7 @@ export function openNewProjectDialog(): void {
             buttons[0].focus();
             return;
         }
-        if (getActiveProjectId() === projectId) replaceProject();
+        if (getActiveProjectId() === projectId) proceed();
         await close();
     };
     buttons[0].onclick = () => { void finish(true); };

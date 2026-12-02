@@ -183,6 +183,28 @@ body.animation-active #main-content { bottom: var(--animation-panel-height, 360p
   font-size: 0;
 }
 
+.menu-bar-project {
+  position: absolute;
+  left: 50%;
+  max-width: 40%;
+  overflow: hidden;
+  transform: translateX(-50%);
+  color: #bbb;
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.menu-bar-project-dirty {
+  display: inline-block;
+  vertical-align: middle;
+  width: 8px;
+  height: 8px;
+  margin-left: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 .menu-bar-items {
   display: flex;
   align-self: stretch;

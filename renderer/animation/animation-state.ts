@@ -1,4 +1,4 @@
-import { Group, Matrix3, Matrix4, Quaternion, Vector3 } from 'three/webgpu';
+import { Group, Matrix3, Matrix4, Quaternion, Vector3, type Box3 } from 'three/webgpu';
 import { deferredPlayerHeadTexture, getPlayerHeadRenderMatrix, getPlayerHeadTexture, previewPlayerHeadTextures } from '../load-project/display/player-head-atlas';
 import { getGroupWorldMatrix, shouldUseGroupPivot, normalizePivotToVector3, type GroupData } from '../controls/grouping/group';
 import { activeAnimation, animationClips, minecraftTransformParts, animationLayers, animationLayerPlayback, animationTimelineEnd, animationChannels, animationPlayback, channelValue, isDisplayReplacement, keyCurve, keyHasChannel, keyTransform, putKey, sampleTrack, setKeyCurve,
@@ -203,7 +203,7 @@ function isUnchangedObjectTrack(track: AnimationTrack, tick: number, node: PoseN
 /** `display` (group IK, bone IK and skinning) is only passed for what is shown; key conversions keep the authored (FK) pose. */
 export function evaluateAnimation(local: AnimationPose, data: AnimationClip | undefined, tick: number, base?: AnimationPose,
     layers: Array<{ clip: AnimationClip; tick: number; carry?: AnimationLayerCarry }> = data ? [{ clip: data, tick }] : [],
-    display?: { ik?: AnimationIk[]; rig?: RigData }): AnimationPose {
+    display?: { ik?: AnimationIk[]; rig?: RigData; box?: (id: string) => Box3 | undefined }): AnimationPose {
     const world: AnimationPose = new Map();
     base = layers.some(layer => layer.clip.tracks.length) ? base ?? evaluateAnimation(local, undefined, 0) : undefined;
     type TrackEntry = { track: AnimationTrack; tick: number; rate: number; carry?: AnimationLayerCarry; below?: TrackEntry };
@@ -264,7 +264,7 @@ export function evaluateAnimation(local: AnimationPose, data: AnimationClip | un
     };
     local.forEach((_, id) => visit(id));
     applyAnimationIk(world, display?.ik);
-    applyRigPose(world, display?.rig);
+    applyRigPose(world, display?.rig, display?.box);
     return world;
 }
 
@@ -329,7 +329,8 @@ export function applyAnimationPose(root: Group, pose: AnimationPose, restoreBase
         meshes.add(mesh);
     }
     meshes.forEach(invalidateBatchBounds);
-    changed = storeRigPose(root, pose) || changed;
+    // Only the preview poses bones; outside it (undo restoring a snapshot) a stored pose would freeze them over their rest pose.
+    if (session?.enabled) changed = storeRigPose(root, pose) || changed;
     if (changed || meshes.size) data.animationPreviewRevision = (data.animationPreviewRevision ?? 0) + 1;
     root.updateMatrixWorld(true);
     previewPlayerHeadTextures(root, new Map([...pose].flatMap(([id, node]) => node.texture ? [[id, node.texture] as const] : [])));
@@ -390,7 +391,10 @@ function applyPreview(root: Group, tick: number, layers?: Array<{ clip: Animatio
     const groupOnly = !session.transition && !hasPendingAnimationProperties(root) && !hasRigSkin(root) && (layers ?? (clip ? [{ clip, tick }] : [])).every(({ clip, tick }) =>
         clip.tracks.every(track => track.type !== 'object' || !track.keys.length || clip.excludedNodes?.includes(track.id)
             || isUnchangedObjectTrack(track, tick, session.local.get(track.id))));
-    const ik = animationProjectData(root)?.ik, display = { ik, rig: root.userData.rig as RigData | undefined };
+    const ik = animationProjectData(root)?.ik, display = { ik, rig: root.userData.rig as RigData | undefined, box: (id: string) => {
+        const ref = objectRef(root, id);
+        return ref ? getInstanceLocalBox(ref.mesh, ref.instanceId)?.applyMatrix4(renderModelTransform(root, id, ref.mesh, ref.instanceId)) : undefined;
+    } };
     const animatedGroups = new Set([...(layers ?? (clip ? [{ clip, tick }] : [])).flatMap(({ clip }) =>
         clip.tracks.filter(track => track.type === 'group' && track.keys.length && !clip.excludedNodes?.includes(track.id)).map(track => track.id)),
         ...ikBones(session.local, ik)]);

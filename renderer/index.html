@@ -32,7 +32,14 @@
         <button id="edit-menu-button" class="menu-bar-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="edit-menu">편집</button>
         <div id="edit-menu" class="menu-bar-popup" role="menu" aria-labelledby="edit-menu-button" hidden></div>
       </div>
-      <button id="summon-menu-button" class="menu-bar-button" type="button" title="내보내기 (모델링: 소환 명령어 · 애니메이션: 데이터팩)">내보내기</button>
+      <div class="menu-bar-dropdown">
+        <button id="export-menu-button" class="menu-bar-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="export-menu">내보내기</button>
+        <div id="export-menu" class="menu-bar-popup" role="menu" aria-labelledby="export-menu-button" hidden>
+          <button type="button" role="menuitem" data-export-action="summon"><span class="lucide-icon" aria-hidden="true">&#xE20A;</span>소환</button>
+          <button type="button" role="menuitem" data-export-action="datapack"><span class="lucide-icon" aria-hidden="true">&#xE129;</span>애니메이션 데이터팩</button>
+          <button type="button" role="menuitem" data-export-action="animation"><span class="lucide-icon" aria-hidden="true">&#xE29B;</span>애니메이션</button>
+        </div>
+      </div>
       <div class="menu-bar-dropdown">
         <button id="help-menu-button" class="menu-bar-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="help-menu">도움!</button>
         <div id="help-menu" class="menu-bar-popup" role="menu" aria-labelledby="help-menu-button" hidden>
@@ -40,6 +47,7 @@
         </div>
       </div>
     </div>
+    <span id="project-save-state" class="menu-bar-project"></span>
   </header>
 
   <div id="loading-overlay">

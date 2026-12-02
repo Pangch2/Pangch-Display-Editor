@@ -2,7 +2,9 @@ import { getShortcuts, matchesShortcut, type ShortcutId } from '../../controls/i
 import { addProject, openProjects } from '../../load-project/pbde/upload-pbde';
 import { saveProject } from '../../save/save-project';
 import { openNewProjectDialog } from '../dialogs/new-project';
-import { openExport } from '../dialogs/summon-command';
+import { openExport, openSummonCommand } from '../dialogs/summon-command';
+import { openAnimationExport } from '../dialogs/animation-export';
+import { openAnimationFileExport } from '../dialogs/animation-file-export';
 import { openUserGuide } from '../dialogs/user-guide';
 
 const menuBar = document.querySelector<HTMLElement>('.menu-bar-items')!;
@@ -104,7 +106,8 @@ window.addEventListener('keydown', event => {
     closeMenus();
     action();
 }, true);
-const summonButton = document.getElementById('summon-menu-button')!;
-summonButton.addEventListener('pointerenter', () => scheduleMenu(closeMenus));
-summonButton.addEventListener('click', () => { closeMenus(); openExport(); });
+const exportActions = { summon: openSummonCommand, datapack: openAnimationExport, animation: openAnimationFileExport };
+for (const button of menuBar.querySelectorAll<HTMLButtonElement>('[data-export-action]')) {
+    button.addEventListener('click', () => exportActions[button.dataset.exportAction as keyof typeof exportActions]());
+}
 document.getElementById('user-guide-button')!.addEventListener('click', openUserGuide);

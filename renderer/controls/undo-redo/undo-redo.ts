@@ -35,6 +35,13 @@ export function record(command: UndoRedoCommand): void {
     undoStack.push(command);
     if (undoStack.length > maxHistory) undoStack.shift()?.dispose?.();
     redoStack.splice(0).forEach(entry => entry.dispose?.());
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event('pde:history-recorded'));
+}
+
+/** Newest undoable edit of a history context; it equals a saved head again after undoing back to it. */
+export function historyHead(key: string): UndoRedoCommand | undefined {
+    const stack = histories.get(key)?.undoStack;
+    return stack?.[stack.length - 1];
 }
 
 async function settleHistoryChange(type: string): Promise<void> {

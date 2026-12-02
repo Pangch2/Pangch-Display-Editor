@@ -45,7 +45,7 @@ import { closeWithAnimation, openWithAnimation } from '../common/ui-open-close.j
 import { isSceneObjectVisible } from '../../controls/scene-visibility';
 import { getBatchMatrixVersion, getInstanceHasHat, getInstanceValue, getInstanceValues, getInstanceWorldMatrix as getBatchInstanceWorldMatrix, instanceValueSize,
     isObjectBatch, objectUuidAt, setInstanceValues, type ObjectBatch, type ObjectRef } from '../../scene-store/object-access';
-import { getSceneRaycastFaces, getSceneRaycastObjects, intersectSceneInstances } from '../../controls/selection/instance-raycast';
+import { getSceneRaycastFaces, getSceneRaycastObjects, intersectSceneInstances, isHeadFaceDrawn, isHeadLayerTriangle } from '../../controls/selection/instance-raycast';
 import {
   createHeadPainterGpuPreview, disposeHeadPainterGpuPreview, headPainterPixelEpsilon, updateHeadPainterGpuPreviewData,
   type HeadPainterGpuPreview, type HeadPainterGpuPreviewData
@@ -438,16 +438,18 @@ function sourceOver(destination: Rgba, source: Rgba, coverage: number): Rgba {
   )).concat(Math.round(alpha * 255)) as Rgba;
 }
 
-function getPainterIntersection(objects?: Mesh[]) {
+function getPainterIntersection(objects?: Mesh[], seeThrough?: Map<ObjectBatch, Set<number>>) {
   return intersectSceneInstances(raycaster, loadedObjectGroup, (mesh, instanceId) => {
     const uuid = objectUuidAt(loadedObjectGroup, mesh, instanceId);
     return !uuid || isSceneObjectVisible(loadedObjectGroup, uuid);
-  }, objects);
+  }, objects, objects ? undefined : (mesh, instanceId, faceIndex) => isHeadFaceDrawn(mesh, instanceId, faceIndex)
+    // Pointer rays also pass layer-2 shells already looked through; adjacent-head rays (objects) keep their own plane.
+    && !(seeThrough?.get(mesh)?.has(instanceId) && isHeadLayerTriangle(mesh, faceIndex)));
 }
 
-function getRaycastHit(deselectOnMiss = false, images?: Map<string, ImageData>, objects?: Mesh[], faceHits?: Map<ObjectBatch, Map<number, PaintHit[]>>, sampleTexture = false): PaintHit | null {
+function getRaycastHit(deselectOnMiss = false, images?: Map<string, ImageData>, objects?: Mesh[], faceHits?: Map<ObjectBatch, Map<number, PaintHit[]>>, sampleTexture = false, seeThrough?: Map<ObjectBatch, Set<number>>): PaintHit | null {
   if (!painterContext) return null;
-  const intersection = getPainterIntersection(objects);
+  const intersection = getPainterIntersection(objects, seeThrough);
   if (!intersection) {
     if (deselectOnMiss) (loadedObjectGroup.userData.resetSelection as (() => void) | undefined)?.();
     return null;
@@ -467,10 +469,19 @@ function getRaycastHit(deselectOnMiss = false, images?: Map<string, ImageData>, 
   const pixelX = Math.min(7, Math.max(0, Math.floor(intersection.uv.x * atlasSize - partX + headPainterPixelEpsilon)));
   const pixelY = Math.min(7, Math.max(0, Math.floor(blockHeight - intersection.uv.y * atlasSize - partY + headPainterPixelEpsilon)));
   let layer: 0 | 1 = imageOverlay ? imageLayer : layerMode === 'layer' ? 1 : 0;
-  if (!imageOverlay && layerMode === 'auto') {
+  // Seen through its clear layer-2 pixel, a head is painted on layer 1 where the ray met it (that index on layer 2 may be opaque).
+  if (!imageOverlay && layerMode === 'auto' && !seeThrough?.get(mesh)?.has(intersection.instanceId)) {
     const packed = images?.get(surface.objectUuid) ?? readPlayerHeadPaint(surface);
     images?.set(surface.objectUuid, packed);
     layer = packed.data[pixelOffset(facePartIndexes[face] + 6, pixelX, pixelY) + 3] > 0 ? 1 : 0;
+  }
+  // Layer 1 under a clear layer-2 pixel: the shell sits 1/32 out at 1.0625× scale, so its UV is off by up to a pixel
+  // on layer 1 — look through this head's shell and aim again (another head's drawn shell in front still counts).
+  if (!objects && !imageOverlay && actualLayer === 1 && layer === 0) {
+    seeThrough ??= new Map();
+    if (!seeThrough.has(mesh)) seeThrough.set(mesh, new Set());
+    seeThrough.get(mesh)!.add(intersection.instanceId);
+    return getRaycastHit(deselectOnMiss, images, objects, faceHits, sampleTexture, seeThrough);
   }
   let columns = sampleTexture ? partSize : cachedFace?.layer === layer ? cachedFace.columns : undefined;
   let rows = sampleTexture ? partSize : cachedFace?.layer === layer ? cachedFace.rows : undefined;
@@ -1075,41 +1086,9 @@ function isFillMatch(data: Uint8ClampedArray, offset: number, target: Rgba, hat:
     && (!hat || data[offset + 3] === target[3]);
 }
 
-/** Steps a cell off its face's edge onto the touching face of the same head (local cube: centre (0,-0.5,0), size 1). */
-function foldOntoAdjacentFace(hit: PaintHit, x: number, y: number, grids: Map<string, [number, number, number, number]>): PaintHit | null {
-  const [origin, across, up] = getHeadPainterFaceAxes(hit.face, 1);
-  const point = origin.addScaledVector(across, gridCellCenter(x, hit.columns, hit.textureWidth))
-    .addScaledVector(up, 1 - gridCellCenter(y, hit.rows, hit.textureHeight));
-  let face = -1;
-  for (let axis = 0; axis < 3; axis++) {
-    const centre = axis === 1 ? -0.5 : 0, offset = point.getComponent(axis) - centre;
-    if (Math.abs(offset) <= 0.5 + 1e-6) continue;
-    const sign = Math.sign(offset);
-    point.setComponent(axis, centre + sign * 0.5).addScaledVector(faceNormals[hit.face], 0.5 - Math.abs(offset));
-    face = faceNormals.findIndex(normal => normal.getComponent(axis) === sign);
-  }
-  if (face < 0) return null;
-  const key = `${hit.surface.objectUuid}|${face}`;
-  let grid = grids.get(key);
-  if (!grid) {
-    const [horizontal, vertical, width, height] = getFaceGridCounts(hit.surface.objectUuid, face,
-      getInstanceWorldMatrix(hit.mesh, hit.instanceId, new Matrix4()), hit.layer);
-    grids.set(key, grid = [Math.max(1, horizontal), Math.max(1, vertical), width, height]);
-  }
-  const [columns, rows, textureWidth, textureHeight] = grid;
-  const [faceOrigin, faceAcross, faceUp] = getHeadPainterFaceAxes(face, 1);
-  const local = point.sub(faceOrigin);
-  const texelX = Math.min(textureWidth - 1, Math.max(0, Math.floor(local.dot(faceAcross) * textureWidth)));
-  const texelY = Math.min(textureHeight - 1, Math.max(0, Math.floor((1 - local.dot(faceUp)) * textureHeight)));
-  return { ...hit, face, columns, rows, textureWidth, textureHeight,
-    x: Math.min(columns - 1, Math.floor((texelX + 0.5) * columns / textureWidth)),
-    y: Math.min(rows - 1, Math.floor((texelY + 0.5) * rows / textureHeight)) };
-}
-
-/** Flood fill over cells of the same colour: across the head's faces and, with adjacent-head painting, onto flush heads. */
+/** Flood fill over cells of the same colour on the clicked face only and, with adjacent-head painting, onto that face of flush heads. */
 function connectedFillHits(start: PaintHit, target: Rgba): PaintHit[] {
   const images = new Map<string, ImageData>();
-  const grids = new Map<string, [number, number, number, number]>();
   const adjacent = new Map<string, (x: number, y: number) => PaintHit | null>();
   const visited = new Set<string>();
   const cells: PaintHit[] = [];
@@ -1127,8 +1106,8 @@ function connectedFillHits(start: PaintHit, target: Rgba): PaintHit[] {
     let next = adjacent.get(key);
     if (!next) adjacent.set(key, next = createAdjacentBrushHit({ ...cell, x: Math.floor(cell.columns / 2), y: Math.floor(cell.rows / 2) },
       cell.columns + 2, cell.rows + 2, undefined, undefined, images));
-    // A flush neighbour head hides this edge's side face, so the fill continues onto the neighbour instead.
-    return next(x, y) ?? foldOntoAdjacentFace(cell, x, y, grids);
+    // Only a flush neighbour's same face continues the fill: face edges stop it.
+    return next(x, y);
   };
   visit(start);
   for (let index = 0; index < cells.length; index++) {
@@ -3177,8 +3156,4 @@ if (import.meta.env.DEV) {
     && isFillMatch(fillPixels, 0, [0, 0, 0, 255], false), 'Bucket matched empty hat pixels as black.');
   console.assert(facePartIndexes.map(index => index + 6).length === 6, 'Bucket six-face scope failed.');
   console.assert(connectedCellIndexes(3, 2, 0, index => index % 3 !== 1).join() === '0,3', 'Bucket connected fill failed.');
-  const foldGrids = new Map(Array.from({ length: 6 }, (_, face) => [`fold|${face}`, [8, 8, 8, 8] as [number, number, number, number]]));
-  const foldHit = { surface: { objectUuid: 'fold' }, face: 2, layer: 0, x: 0, y: 0, columns: 8, rows: 8, textureWidth: 8, textureHeight: 8 } as PaintHit;
-  const folded = foldOntoAdjacentFace(foldHit, 0, -1, foldGrids);
-  console.assert(folded?.face === 4 && folded.x === 7 && folded.y === 0, 'Bucket fill did not cross from the top face to the front face.');
 }

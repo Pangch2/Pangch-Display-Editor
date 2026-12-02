@@ -18,7 +18,7 @@ import {
     type Intersection,
     type Object3D
 } from 'three/webgpu';
-import { getBatchMatrixVersion, getInstanceCount, getInstanceMatrix, getInstanceValue, getInstanceValueVersion, hashInstanceRows, instanceValueSize,
+import { getBatchMatrixVersion, getInstanceCount, getInstanceHasHat, getInstanceMatrix, getInstanceValue, getInstanceValueVersion, hashInstanceRows, instanceValueSize,
     isObjectBatch } from '../../scene-store/object-access';
 import { ObjectBatch } from '../../scene-store/object-batch';
 
@@ -339,11 +339,24 @@ export function warmSceneRaycast(root: Group): void {
     requestIdleCallback(step, { timeout: 2000 });
 }
 
+/** Layer-2 shell triangles of a player head (second 12 of each 24); image-head overlays (24+) are not. */
+export function isHeadLayerTriangle(mesh: ObjectBatch, faceIndex: number): boolean {
+    return instanceValueSize(mesh, 'headLayerVisible') > 0
+        && !(mesh.userData.imageHeadLayer !== undefined && faceIndex >= 24) && faceIndex % 24 >= 12;
+}
+
+/** False on a layer-2 shell that draws nothing (no hat pixels, or the layer hidden): it sits 1/32 out and would catch clicks meant for what it covers. */
+export function isHeadFaceDrawn(mesh: ObjectBatch, instanceId: number, faceIndex: number): boolean {
+    return !isHeadLayerTriangle(mesh, faceIndex)
+        || (getInstanceHasHat(mesh, instanceId) !== false && getInstanceValue(mesh, instanceId, 'headLayerVisible') !== 0);
+}
+
 export function intersectSceneInstances(
     raycaster: Raycaster,
     root: Group,
     acceptInstance?: (mesh: ObjectBatch, instanceId: number) => boolean,
-    objects?: Mesh[]
+    objects?: Mesh[],
+    acceptFace?: (mesh: ObjectBatch, instanceId: number, faceIndex: number) => boolean
 ): Intersection | null {
     let nearest: Intersection | null = null;
     const intersect = (object: Object3D) => {
@@ -382,6 +395,7 @@ export function intersectSceneInstances(
             pickMesh.raycast(raycaster, intersections);
             for (const hit of intersections) {
                 if (textLayout && !isTextDisplayPixelVisible(mesh, instanceId, hit)) continue;
+                if (acceptFace && !acceptFace(mesh, instanceId, hit.faceIndex!)) continue;
                 if (nearest && hit.distance > nearest.distance) continue;
                 hit.instanceId = instanceId;
                 hit.object = mesh;
@@ -428,6 +442,7 @@ export function intersectSceneInstances(
                 const normal = face.geometry.getAttribute('normal');
                 for (const triangle of face.triangles) {
                     if (triangle.offset < face.start || triangle.offset >= face.start + face.count) continue;
+                    if (face.instanceId !== undefined && acceptFace && !acceptFace(mesh as unknown as ObjectBatch, face.instanceId, triangle.offset / 3)) continue;
                     let material = mesh.material;
                     let materialIndex = 0;
                     if (Array.isArray(material)) {
@@ -473,6 +488,7 @@ export function intersectSceneInstances(
             const textLayout = isObjectBatch(mesh) && instanceValueSize(mesh, 'textDisplayLayout') === 4;
             for (const hit of intersections) {
                 if (face.instanceId !== undefined && textLayout && !isTextDisplayPixelVisible(mesh as unknown as ObjectBatch, face.instanceId, hit)) continue;
+                if (face.instanceId !== undefined && acceptFace && !acceptFace(mesh as unknown as ObjectBatch, face.instanceId, hit.faceIndex!)) continue;
                 if (nearest && (face.instanceId === undefined ? hit.distance >= nearest.distance : hit.distance > nearest.distance)) continue;
                 hit.object = mesh;
                 if (face.instanceId !== undefined) hit.instanceId = face.instanceId;
@@ -640,6 +656,13 @@ if (import.meta.env.DEV) {
     const hit = intersectSceneInstances(new Raycaster(new Vector3(12, 1, 2), new Vector3(0, 0, -1)), root);
     const transparentHit = intersectSceneInstances(new Raycaster(new Vector3(11, 1, 2), new Vector3(0, 0, -1)), root);
     console.assert(hit?.instanceId === 1 && !transparentHit, 'Text display picking must ignore transparent pixels.');
+    const headValues: Record<string, number> = { headLayerVisible: 1, instanceHasHat: 0 };
+    const headMesh = { userData: {}, geometry: { getAttribute: (name: string) => name in headValues
+        ? { itemSize: 1, getX: () => headValues[name], getComponent: () => headValues[name] } : undefined } } as unknown as ObjectBatch;
+    console.assert(!isHeadLayerTriangle(headMesh, 11) && isHeadLayerTriangle(headMesh, 12) && isHeadLayerTriangle(headMesh, 23)
+        && isHeadFaceDrawn(headMesh, 0, 11) && !isHeadFaceDrawn(headMesh, 0, 12), 'A hatless head\'s layer-2 shell must not catch clicks.');
+    headValues.instanceHasHat = 1;
+    console.assert(isHeadFaceDrawn(headMesh, 0, 12), 'A drawn layer-2 shell must stay pickable.');
     pickingGeometry.dispose();
     pickingMaterial.map?.dispose();
     pickingMaterial.dispose();
