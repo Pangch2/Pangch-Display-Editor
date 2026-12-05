@@ -761,6 +761,8 @@ function reserveInstances(batch: OverlayBatch, count: number, grow?: (capacity: 
     }
     batch.count = count;
     batch.instances!.clearUpdateRanges();
+    // An explicit full range: a later markBoxes (the joint preview, same frame) would otherwise narrow the upload to its box.
+    if (count) batch.instances!.addUpdateRange(0, count * old.itemSize);
     batch.instances!.needsUpdate = true;
     return batch.instances!.array as Float32Array;
 }
@@ -826,7 +828,8 @@ export function updateSelectionOverlay(
     vertexQueue: QueueItem[],
     isVertexMode: boolean,
     selectionHelper: Object3D,
-    selectedVertexKeys: Set<string>
+    selectedVertexKeys: Set<string>,
+    faceMatrix: Matrix4 | null = null
 ): void {
     ensureSelectionOverlays(scene);
     const boxes = selectionOverlay!;
@@ -881,6 +884,9 @@ export function updateSelectionOverlay(
         }
     }
 
+    // Face mode outlines only the picked face, in the selection's own color; no object index, so per-object refreshes leave it alone.
+    if (faceMatrix && itemsToRender.length) itemsToRender.splice(0, Infinity, { matrix: faceMatrix.clone(), color: itemsToRender[0].color, source: { type: 'object' } });
+
     const queueItemsToRender: OverlayItem[] = [];
     const groups = getGroups();
     const processQueueItem = (item: QueueItem) => {
@@ -926,7 +932,7 @@ export function updateSelectionOverlay(
 
     // Aggregate boxes follow the item boxes: the multi-selection box first, then one per bundle.
     const boxesToDraw: Box3[] = [];
-    const hasMultiBox = _getSelectedObjectCount(currentSelection) + (currentSelection.groups?.size || 0) > 1;
+    const hasMultiBox = !faceMatrix && _getSelectedObjectCount(currentSelection) + (currentSelection.groups?.size || 0) > 1;
     if (hasMultiBox) boxesToDraw.push(getSelectionBoundingBox(currentSelection));
     vertexQueue.forEach(qItem => {
         if (qItem.type === 'bundle' && qItem.items && qItem.items.length > 1) {

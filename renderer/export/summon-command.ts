@@ -210,7 +210,9 @@ function textNbt(name: string, options: TextDisplayOptions): Compound {
 
 type NbtChunks = Generator<string | undefined>;
 
-function* createSummonCommands(project: Group, limit: number, separate = false, collect?: (entity: Compound) => void, expandRoot = false): NbtChunks {
+/** shown: instance matrices to export instead of the scene's (the joint preview's filled joint pieces). */
+function* createSummonCommands(project: Group, limit: number, separate = false, collect?: (entity: Compound) => void, expandRoot = false,
+  shown?: ReadonlyMap<string, Matrix4>): NbtChunks {
   const summonPrefix = separate ? '' : getSummonPrefix(project);
   const data = project.userData;
   const refs = data.objectUuidToInstance as Map<string, ObjectRef> | undefined;
@@ -284,7 +286,8 @@ function* createSummonCommands(project: Group, limit: number, separate = false, 
       entity.item = item;
     }
     editorModel.identity();
-    getInstanceMatrix(mesh, ref.instanceId, matrix);
+    const previewed = shown?.get(uuid);
+    if (previewed) matrix.copy(previewed); else getInstanceMatrix(mesh, ref.instanceId, matrix);
     const instanceModel = objectModelTransform(project, uuid);
     editorModel.copy(instanceModel);
     if (mesh.userData.pbdeModelMatrix) editorModel.multiply(transform.fromArray(mesh.userData.pbdeModelMatrix));
@@ -426,28 +429,29 @@ function* splitPassengers(entity: Compound, passengers: (limit: number) => NbtCh
   }
 }
 
-function* summonCommands(project: Group, mode: SummonExportMode, expandRoot: boolean): NbtChunks {
+function* summonCommands(project: Group, mode: SummonExportMode, expandRoot: boolean, shown?: ReadonlyMap<string, Matrix4>): NbtChunks {
   if (!project.userData.objectUuidToInstance?.size) return;
   const limit = summonCommandLimits[mode];
   try {
-    yield* createSummonCommands(project, limit, mode === 'separate', undefined, expandRoot);
+    yield* createSummonCommands(project, limit, mode === 'separate', undefined, expandRoot, shown);
   } catch (error) {
     throw new Error(`${mode === 'command' ? 'Command' : mode === 'datapack' ? 'DataPack' : 'Separate'} · 최대 ${limit.toLocaleString()}자: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
-export function generateSummonCommands(project: Group, mode: SummonExportMode = 'command', expandRoot = false): string[] {
+export function generateSummonCommands(project: Group, mode: SummonExportMode = 'command', expandRoot = false, shown?: ReadonlyMap<string, Matrix4>): string[] {
   const commands: string[] = [];
-  for (const command of summonCommands(project, mode, expandRoot)) if (command !== undefined) commands.push(command);
+  for (const command of summonCommands(project, mode, expandRoot, shown)) if (command !== undefined) commands.push(command);
   return commands;
 }
 
-export async function generateSummonCommandsAsync(project: Group, mode: SummonExportMode = 'command', expandRoot = false, signal?: AbortSignal): Promise<string[]> {
+export async function generateSummonCommandsAsync(project: Group, mode: SummonExportMode = 'command', expandRoot = false, signal?: AbortSignal,
+  shown?: ReadonlyMap<string, Matrix4>): Promise<string[]> {
   signal?.throwIfAborted();
   const commands: string[] = [];
   let deadline = performance.now() + 8;
   let steps = 0;
-  for (const command of summonCommands(project, mode, expandRoot)) {
+  for (const command of summonCommands(project, mode, expandRoot, shown)) {
     signal?.throwIfAborted();
     if (command !== undefined) commands.push(command);
     if (++steps % 128 === 0 && performance.now() >= deadline) {

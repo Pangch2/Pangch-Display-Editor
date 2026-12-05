@@ -1,5 +1,5 @@
 import { Box3, Matrix4, Quaternion, Vector3, type Group } from 'three/webgpu';
-import { armContact, boxCorners, fitJointLayer, type RigJointDisplay } from './rig-joint-fill';
+import { armContact, boxCorners, fitJointLayer, jointPrismEnd, type RigJointDisplay } from './rig-joint-fill';
 import type { AnimationPose } from '../animation/animation-state';
 import { rigGroupBones, rigJointBone, rigRestWorlds, type RigArmature, type RigData, type RigNull } from './rig-data';
 
@@ -154,8 +154,10 @@ export function rigJointMatrix(armature: RigArmature, id: string, display: (id: 
         const shape = shapes && display(other);
         if (shape && !shape.box.isEmpty()) shapes.push(shape);
     }
-    // Between two arms, any number of pieces fill the run from each corner of the parent's end face straight to the same corner of
-    // the child's start face, as posed: bent, twisted or both, the layers take their share of it in weight order.
+    // Between two arms, any number of pieces fill one prism from the parent's end face to the child's start face as bent (see
+    // jointPrismEnd), the layers taking their share of it in weight order with their sides flush. A twist is not shared either: the
+    // child's face is lined up with the parent's about the bone, so the pieces keep to the parent and the child, however it is turned
+    // (modeled or posed), swivels on the last one.
     {
         const [u, v] = columns.filter((_, i) => i !== thinIndex).map(column => column.clone().normalize());
         if (u.clone().cross(pieceAxis).dot(v) < 0) v.negate();
@@ -165,17 +167,19 @@ export function rigJointMatrix(armature: RigArmature, id: string, display: (id: 
         const upper = armContact(arms.get(child.parent!)!, toSection, section, true);
         const lower = armContact(arms.get(child.id)!, toSection.clone().multiply(straighten), section, false);
         if (upper && lower && Math.min(size.x, size.y, size.z) > 1e-9) {
+            const edgeAngle = (quad: Vector3[]) => Math.atan2(quad[1].z - quad[0].z, quad[1].x - quad[0].x);
+            const middle = lower.reduce((sum, p) => sum.add(p), new Vector3()).multiplyScalar(0.25), untwist = edgeAngle(lower) - edgeAngle(upper);
+            const lined = lower.map(p => p.clone().sub(middle).applyAxisAngle(new Vector3(0, 1, 0), untwist).add(middle));
             const posedFace = (quad: Vector3[], turn: Quaternion) => quad.map(p => p.clone().applyMatrix4(sectionFrame).applyQuaternion(turn));
-            const parentFace = posedFace(upper, qa), childFace = posedFace(lower, bend.clone().multiply(qa).multiply(twist));
-            const crossSection = (t: number) => parentFace.map((p, i) => p.clone().lerp(childFace[i], t));
-            // atan, not atan2: q and -q are one turn, so the angle stays within ±180°.
-            const twistAngle = 2 * Math.atan(new Vector3(twist.x, twist.y, twist.z).dot(axis) / twist.w);
-            // Unbent (a pure twist) there is no bend axis: the narrowing goes across the piece's side instead.
+            const parentFace = posedFace(upper, qa), childFace = posedFace(lined, bend.clone().multiply(qa));
+            const prismEnd = jointPrismEnd(parentFace, childFace, along);
+            const crossSection = (t: number) => parentFace.map((p, i) => p.clone().lerp(prismEnd[i], t));
+            // Unbent there is no bend axis: the narrowing goes across the piece's side instead.
             const bendAxis = along.clone().cross(bent);
             if (bendAxis.lengthSq() < 1e-12) bendAxis.copy(u).applyQuaternion(qa);
             // Each display of a layer fits its own part of the opening (the layer splits across as well as along the bone); one where
             // nothing opens keeps the whole layer's fit.
-            const fit = (tile?: Box3) => fitJointLayer(section, first, last, crossSection, bendAxis.normalize(), rank % 2 ? 5e-4 : 2.5e-4, tile, twistAngle * (last - first));
+            const fit = (tile?: Box3) => fitJointLayer(section, first, last, crossSection, bendAxis.normalize(), rank % 2 ? 5e-4 : 2.5e-4, tile);
             const fitted = fit(new Box3().setFromPoints(boxCorners(own, toSection))) ?? fit();
             if (fitted) return move.multiply(fitted).multiply(toSection);
         }
@@ -205,11 +209,13 @@ export function rigJointMatrix(armature: RigArmature, id: string, display: (id: 
             : undefined;
     };
     // The fill starts where the first of the parent's edge corners ends and stops where the last of the child's begins, so no gap
-    // opens beside an arm whose end is tilted; without arms it spans the piece's own faces.
+    // opens beside an arm whose end is tilted; without arms it spans the faces of the whole stack of pieces, so each layer's share of
+    // it starts where the layer is modeled (its own faces would shrink it to its share the moment the bend starts).
+    const stack = new Box3().setFromPoints(pieces.flatMap(piece => boxCorners(piece.shape, toFrame)));
     const parentArm = (sign: number) => armEnd(child.parent!, new Matrix4(), new Matrix4(), y => y >= extent.min.y - width / 2, ys => Math.min(...ys), sign)
-        ?? [sign > 0 ? extent.max.x : extent.min.x, extent.min.y];
+        ?? [sign > 0 ? extent.max.x : extent.min.x, stack.min.y];
     const childArm = (sign: number) => armEnd(child.id, new Matrix4().makeRotationFromQuaternion(twist), straighten, y => y <= extent.max.y + width / 2, ys => Math.max(...ys), sign)
-        ?? [sign > 0 ? extent.max.x : extent.min.x, extent.max.y];
+        ?? [sign > 0 ? extent.max.x : extent.min.x, stack.max.y];
     // An edge at a fraction of the bend: from the parent's arm end to the child's, turned by that much of the bend.
     const turn = (amount: number) => new Matrix4().makeRotationAxis(hinge, angle * amount);
     // The piece's outermost corner (the middle of its outer face when that faces straight out) is what meets the edges.
@@ -228,7 +234,11 @@ export function rigJointMatrix(armature: RigArmature, id: string, display: (id: 
     const halfStep = 0.5 / shares.length, beforeMiddle = turn(0.5 - halfStep), afterMiddle = turn(0.5 + halfStep);
     const mean = (direction: Vector3) => direction.clone().applyMatrix4(beforeMiddle).add(direction.clone().applyMatrix4(afterMiddle)).multiplyScalar(0.5);
     // Trim only material wholly inside the crease. On a diagonal bend the open half of the section can reach both side faces.
-    const trim = inner(1).sub(inner(0)).dot(pieceAxis.clone().applyMatrix4(turn(0.5))) <= 0;
+    // The run across the bend changes linearly from the inner side to the outer one, so the piece keeps from where it closes (at the
+    // inner side as the inner corners meet, toward the bone as the bend grows): the trim grows from nothing instead of jumping.
+    const midAxis = pieceAxis.clone().applyMatrix4(turn(0.5));
+    const innerRun = inner(1).sub(inner(0)).dot(midAxis), outerRun = edge(1).sub(edge(0)).dot(midAxis), trim = innerRun <= 0;
+    const keepFrom = trim && outerRun > 0 ? Math.min(0, extent.min.x + width * innerRun / (innerRun - outerRun)) : 0;
     const inFrame = frame.clone().transpose();
     const faces = [0, 1, 2].filter(index => index !== thinIndex).map(index => {
         const normal = columns[index].clone().applyMatrix4(inFrame).setY(0).normalize();
@@ -238,8 +248,8 @@ export function rigJointMatrix(armature: RigArmature, id: string, display: (id: 
     if (trim) for (const normal of faces) {
         const offsets = plateCorners.map(point => point.x * normal.x + point.z * normal.z), far = Math.max(...offsets);
         const span = (far - Math.min(...offsets)) * normal.x;
-        if (span <= 0 || span <= extent.max.x) continue;
-        const cut = 1 - Math.max(0, extent.max.x) / span;
+        if (span <= 0 || span <= extent.max.x - keepFrom) continue;
+        const cut = 1 - Math.max(0, extent.max.x - keepFrom) / span;
         squash.premultiply(new Matrix4().set(1 - cut * normal.x * normal.x, 0, -cut * normal.x * normal.z, cut * far * normal.x, 0, 1, 0, 0,
             -cut * normal.z * normal.x, 0, 1 - cut * normal.z * normal.z, cut * far * normal.z, 0, 0, 0, 1));
     }

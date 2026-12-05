@@ -368,7 +368,8 @@ export function setAnimationEnabled(root: Group, enabled: boolean): void {
         session.base = base; session.local = local;
         root.userData.animation ??= { duration: 100, tracks: [] } satisfies AnimationData;
         session.enabled = true;
-        if (animationData(root)!.tracks.length) previewAnimation(root, session.tick);
+        // A rig with weights poses its displays (joint fills) even without keys.
+        if (animationData(root)!.tracks.length || hasRigSkin(root)) previewAnimation(root, session.tick);
     } else {
         setAnimationCameraPreview(root, false);
         syncAnimationTargets(root);

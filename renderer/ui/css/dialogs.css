@@ -728,6 +728,23 @@
   margin-bottom: 20px;
 }
 
+.settings-search {
+  box-sizing: border-box;
+  width: 100%;
+  margin-bottom: 16px;
+  padding: 7px 10px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-control-radius);
+  background: var(--ui-control-bg);
+  font: inherit;
+  font-size: 13px;
+}
+
+/* Search hides these; their own display rules would otherwise override [hidden]. */
+.settings-content :is(fieldset, .settings-row, .settings-shortcut-row, .settings-shortcut-category)[hidden] {
+  display: none;
+}
+
 .settings-shortcut-header,
 .settings-shortcut-row {
   display: grid;

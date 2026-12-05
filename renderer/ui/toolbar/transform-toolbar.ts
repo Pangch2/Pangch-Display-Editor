@@ -12,7 +12,7 @@ export const transformToolbarTools: { action: TransformToolbarAction; label: str
     { action: 'scale', label: '크기', icon: '\ue2ec' },
     { action: 'toggleScaleMode', label: '블록벤치 스케일', mask: 'blockbench-scale', defaultHidden: true },
     { action: 'toggleSmartScale', label: '스마트 스케일', icon: '\ue357', defaultHidden: true },
-    { action: 'shear', label: '기울이기 (shear)', mask: 'shear', defaultHidden: true },
+    { action: 'face', label: '면 변형', mask: 'shear', defaultHidden: true },
     { action: 'toggleVertex', label: '버텍스 모드', icon: '\ue121', defaultHidden: true },
     { action: 'toggleSpace', label: '좌표계', icon: '\ue0e8' },
     { action: 'togglePivot', label: '피벗', icon: '\ue0ac' },
@@ -153,7 +153,7 @@ export function initTransformToolbar(getControls: () => TransformToolbarControls
                 : tool.action === 'toggleVertex' ? state.vertexMode : state.mode === tool.action);
             if (button.getAttribute('aria-pressed') !== String(pressed)) button.setAttribute('aria-pressed', String(pressed));
             if (tool.action === 'toggleVertex') {
-                const glyph = transformToolbarTools.find(tool => tool.action === (state?.mode === 'shear' ? 'rotate' : state?.mode))?.icon ?? tool.icon;
+                const glyph = transformToolbarTools.find(tool => tool.action === (state?.mode === 'face' ? 'translate' : state?.mode))?.icon ?? tool.icon;
                 if (button.firstElementChild!.textContent !== glyph) button.firstElementChild!.textContent = glyph;
             }
         });

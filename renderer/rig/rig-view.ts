@@ -327,14 +327,15 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
             rigDragged();
             return;
         }
-        // Each move keys again from the drag's start, so bound displays follow live and the skin is never keyed into them.
+        // Each move keys again from the drag's start, so bound displays follow live and the skin is never keyed into them; like a
+        // display drag, only the channels that changed get keys.
         restoreAnimationSnapshot(root, drag.animation);
         const posed: Map<string, number[]> = root.userData.rigPose ??= new Map(), worlds = posedWorlds(root), tops = [...selectedTops()];
         const delta = world.clone().multiply(worlds.get(anchor)!.clone().invert());
         for (const [armature, ids] of tops) for (const id of ids) {
             for (const node of [{ id }, ...rigDescendants(armature, id)]) posed.set(node.id, delta.clone().multiply(worlds.get(node.id)!).toArray());
         }
-        recordAnimationTransform(root, drag.animation, tops.flatMap(([, ids]) => ids));
+        recordAnimationTransform(root, drag.animation);
         previewAnimation(root);
         drag.moved = true;
     });
@@ -351,7 +352,8 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
     });
 
     // Capture on the canvas parent runs before the editor's own pointer handlers on the canvas.
-    let press: (Point & { hit?: string; box: boolean; free: boolean; toggle: boolean }) | undefined;
+    let press: (Point & { hit?: string; box: boolean; free: boolean; toggle: boolean; gizmo?: Matrix4 }) | undefined;
+    const pose = (object: Object3D) => new Matrix4().compose(object.position, object.quaternion, object.scale);
     renderer.domElement.parentElement!.addEventListener('pointerdown', event => {
         delete renderer.domElement.dataset.rigPointer;
         press = undefined;
@@ -360,15 +362,22 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
         const rect = renderer.domElement.getBoundingClientRect();
         const pointer = { x: (event.clientX - rect.left) / rect.width * 2 - 1, y: -(event.clientY - rect.top) / rect.height * 2 + 1, button: 0 };
         controls.pointerHover(pointer); editor.pointerHover(pointer);
-        if (controls.object && controls.axis) { renderer.domElement.dataset.rigPointer = 'gizmo'; return; }
+        // A click on either gizmo picks what is behind it; a press that moves the gizmo is a drag (objectChange below).
+        const gizmo = [controls, editor].find(gizmo => gizmo.object && gizmo.axis)?.object;
         const box = matchesPointerShortcut(event, 'boxSelect');
-        // The editor's gizmo handles, box select and vertex mode keep their presses, though bones are drawn over them.
-        const free = editor.axis === null && !isVertexMode() && !box;
+        // Box select and vertex mode keep their presses, though bones are drawn over them.
+        const free = !isVertexMode() && !box;
         const hit = free && pickFilter !== 'displays' ? pick(event) : undefined;
         // A press on a bone (or, with bones only, anywhere) is not the editor's selection click, but dragging from it still orbits the camera.
         if (hit || (free && pickFilter === 'bones')) renderer.domElement.dataset.rigPointer = 'bone';
-        press = { x: event.clientX, y: event.clientY, hit, box, free, toggle: matchesPointerShortcut(event, 'multiSelect') };
+        press = { x: event.clientX, y: event.clientY, hit, box, free, toggle: matchesPointerShortcut(event, 'multiSelect'), gizmo: gizmo && pose(gizmo) };
     }, { capture: true });
+    for (const gizmo of [controls, editor]) gizmo.addEventListener('objectChange', () => {
+        if (!press?.gizmo || press.gizmo.equals(pose(gizmo.object!))) return;
+        press = undefined;
+        // Also read by the editor's click (controls/gizmo/gizmo.ts) on this pointerup.
+        renderer.domElement.dataset.rigPointer = 'gizmo';
+    });
     // Runs after the editor's own click and box selection on the canvas.
     window.addEventListener('pointerup', event => {
         const started = press;

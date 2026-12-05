@@ -289,7 +289,7 @@ function besideJointPlate(corners: Vector3[], center: Vector3, axis: Vector3): (
  * Automatic weights, redone for the given displays (binding them to this armature): each follows its nearest bone, except thin
  * plates lying across a joint (the origin of a bone with its joint on), which are shared between that bone and its parent. Plates
  * side by side (a joint section built from several displays) are one layer; copies stacked on one spot are the layers, spread evenly
- * from the parent's side ((k+1)/(n+1) to the bone for the k-th of n), so they round the joint.
+ * from the parent's side ((k+1)/(n+1) to the bone for the k-th of n), the order in which they share the joint.
  */
 export function autoRigWeights(root: Group, armatureId: string, ids: Iterable<string>): number {
     const rig = rigData(root), armature = rig.armatures.find(entry => entry.id === armatureId);

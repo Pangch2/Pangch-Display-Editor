@@ -38,17 +38,38 @@ function clip([from, to]: number[], min: number, max: number, start: number, siz
 }
 
 /**
- * Fits a modeled layer to its share [first, last] of the opening between the arms, which runs straight from each corner of the parent
- * arm's face to the same corner of the child's (`crossSection`). A layer cannot bend, so it is a prism along the path of the corners that open most, so its outer edge runs exactly from one cut to
- * the next, and its section is the least that holds both cuts slid along that path (for a plain bend the cuts are its diagonals).
- * Each layer so holds both of its cuts whole, and the layers meet without a notch even across a twisted bend. Only the
- * part of the section the bend opens is kept: where it closes the arms overlap and hide it. `hinge` is the bend's axis (unit); across
- * it the layer is `inset` narrower on each side, so where a neighbour or an arm overlaps it their side faces do not fight.
- * `tile` (a display of a layer built side by side, in the section's frame) fits only its own part of the section, so a layer bent across
- * a corner follows the uneven opening tile by tile; the result then maps the tile's box. `twist` is the layer's share of the twist about
- * the bone (radians, its last cut against its first).
+ * The child's end of the opening as one prism from the parent's face: every corner runs the same way, the way the corners that open
+ * run (weighted by how far they open past the parent's face, `forward` being the parent's bone), as far along it as its own run
+ * reaches. Layers cut from one prism keep their sides in its four planes, so no step shows from one layer to the next; whatever else
+ * differs between the arms' faces (size, offset, the bend's pivot off their meeting plane) shows once, at the child's seam.
  */
-export function fitJointLayer(section: Box3, first: number, last: number, crossSection: (t: number) => Vector3[], hinge: Vector3, inset: number, tile = section, twist = 0): Matrix4 | undefined {
+export function jointPrismEnd(parent: Vector3[], child: Vector3[], forward: Vector3): Vector3[] {
+    const runs = parent.map((p, i) => child[i].clone().sub(p)), opens = runs.map(run => run.dot(forward));
+    // While the opening is small next to the face, the faces' offsets steer the runs more than the bend does: an even share along the bend
+    // (halfway between the parent's bone and the child's face) holds the way there, fading out as a corner opens past a fifth of the face,
+    // so the way turns smoothly as the bend starts. (The runs themselves as that share let a flush joint's closing corners cancel its
+    // opening ones; the faces' slight offsets then tipped the way over and the prism fell short of the child's face.)
+    const margin = 0.2 * Math.max(...parent.map(p => p.distanceTo(parent[0]))), even = (margin * Math.max(0, 1 - Math.max(...opens) / margin)) ** 2;
+    // Both faces list their corners alike, so their normals turn together (past a right angle the child's faces back along the bone).
+    const normal = (quad: Vector3[]) => quad[1].clone().sub(quad[0]).cross(quad[2].clone().sub(quad[0]));
+    const mid = forward.clone().addScaledVector(normal(child).normalize(), Math.sign(normal(parent).dot(forward)) || 1).normalize();
+    const reach = runs.reduce((sum, run) => sum + run.length(), 0);
+    const way = runs.reduce((sum, run, i) => sum.addScaledVector(run, Math.max(0, opens[i]) ** 2), mid.multiplyScalar(even * reach)).normalize();
+    return parent.map((p, i) => p.clone().addScaledVector(way, runs[i].dot(way)));
+}
+
+/**
+ * Fits a modeled layer to its share [first, last] of the opening between the arms, which runs straight from each corner of the parent
+ * arm's face to its corner at the child's end (`crossSection`: one prism, see jointPrismEnd). A layer cannot bend, so it is a prism
+ * along the path of the corners that open most, so its outer edge runs exactly from one cut to the next, and its section is the least
+ * that holds both cuts slid along that path (for a plain bend the cuts are its diagonals). Each layer so holds both of its cuts whole,
+ * and the layers meet without a notch. Only the part of the section the bend opens is kept: where it closes the arms overlap and hide
+ * it. `hinge` is the bend's axis (unit); along it and square to it the layer is `inset` (a fraction of the section's width) narrower
+ * on each side, so where a neighbour or an arm overlaps it their side faces do not fight.
+ * `tile` (a display of a layer built side by side, in the section's frame) fits only its own part of the section, so a layer bent across
+ * a corner follows the uneven opening tile by tile; the result then maps the tile's box.
+ */
+export function fitJointLayer(section: Box3, first: number, last: number, crossSection: (t: number) => Vector3[], hinge: Vector3, inset: number, tile = section): Matrix4 | undefined {
     const normalOf = (quad: Vector3[]) => quad[2].clone().sub(quad[0]).add(quad[3]).sub(quad[1]).cross(quad[1].clone().sub(quad[0]).add(quad[3]).sub(quad[2])).normalize();
     const ends = [crossSection(0), crossSection(1)], normal = normalOf(crossSection(0.5));
     // The part of the section that shows: where the bend pulls the arms' faces apart, or where each arm's corner sticks out clearly beside
@@ -61,7 +82,10 @@ export function fitJointLayer(section: Box3, first: number, last: number, crossS
     const measures = [normal, faces[0].n, faces[1].n].map(axis => travels.map(travel => travel.dot(axis)));
     measures.push(travels.map((travel, i) => Math.min(...faces.map((face, end) =>
         Math.max((end ? -1 : 1) * (i & 1 ? 1 : -1) * travel.dot(face.u), (end ? -1 : 1) * (i & 2 ? 1 : -1) * travel.dot(face.v)))) - margin));
-    if (measures.every(gaps => gaps.every(gap => gap <= 0))) return undefined;
+    // Where nothing opens (the arms overlap all round) the layer keeps the fit it had as it closed: measured from the corner nearest to
+    // opening, it lies flat there, hidden, rather than switching to another fill (that switch jumped by a fifth of the arm).
+    const nearest = Math.max(...measures.flat());
+    if (nearest <= 0) for (const gaps of measures) gaps.forEach((gap, i) => gaps[i] = gap - nearest);
     // Along a pair of edges (from corner i to j) each measure is open from an end it opens at to where it closes. The kept range runs
     // over all of them; an end that barely opens (by less than the margin) is let go gradually, so the range moves smoothly with the bend.
     const ease = (gap: number) => Math.min(1, Math.max(0, gap / margin));
@@ -78,8 +102,9 @@ export function fitJointLayer(section: Box3, first: number, last: number, crossS
     };
     const range = (values: number[]) => [Math.min(...values), Math.max(...values)];
     // A tile keeps to its own part of the kept range.
-    const size = section.getSize(new Vector3()), [a0, a1] = clip(kept([[0, 1], [2, 3]]), tile.min.x, tile.max.x, section.min.x, size.x);
-    const [c0, c1] = clip(kept([[0, 2], [1, 3]]), tile.min.z, tile.max.z, section.min.z, size.z);
+    const keptA = kept([[0, 1], [2, 3]]), keptC = kept([[0, 2], [1, 3]]);
+    const size = section.getSize(new Vector3()), [a0, a1] = clip(keptA, tile.min.x, tile.max.x, section.min.x, size.x);
+    const [c0, c1] = clip(keptC, tile.min.z, tile.max.z, section.min.z, size.z);
     const point = (quad: Vector3[], a: number, c: number) => quad[0].clone().lerp(quad[1], a).lerp(quad[2].clone().lerp(quad[3], a), c);
     const trim = (quad: Vector3[]) => [point(quad, a0, c0), point(quad, a1, c0), point(quad, a0, c1), point(quad, a1, c1)];
     const [from, to] = ends.map(trim);
@@ -91,31 +116,21 @@ export function fitJointLayer(section: Box3, first: number, last: number, crossS
     const weights = opens.map(open => Math.max(0, open - floor) ** 2), total = weights.reduce((sum, weight) => sum + weight, 0);
     const cuts = [trim(crossSection(first)), trim(crossSection(last))];
     const facing = normalOf(cuts[0]).add(normalOf(cuts[1])).normalize();
-    // The layer's share of the twist turns its last cut against its first about the bone (`turned` turns cut `i` by `amount` of that
-    // about the middle of the whole layer's cut, so tiles turn about the bone too). The layer's path follows the bend alone, as if both
-    // cuts were turned halfway, so it does not shear round with one corner.
-    const middles = [first, last].map(t => crossSection(t).reduce((sum, p) => sum.add(p), new Vector3()).multiplyScalar(0.25));
-    const turned = (i: number, amount: number) => cuts[i].map(p => p.clone().sub(middles[i]).applyAxisAngle(facing, twist * amount).add(middles[i]));
     const corner = (cut: Vector3[]) => cut.reduce((sum, p, i) => sum.addScaledVector(p, weights[i] / total), new Vector3());
     const [start, end] = cuts.map(corner);
     // The caps lie halfway between the two cuts; where the share barely opens, the layer stays thin rather than turning inside out.
     const thickness = end.clone().sub(start);
-    // A tile that barely opens thins out with it, and lies flat where nothing opens (there its cuts cross, which says nothing of a thickness).
-    if (tile !== section) thickness.multiplyScalar(Math.min(1, Math.max(0, most / margin)));
-    const open = Math.min(1, Math.max(0, thickness.dot(facing) / margin));
-    // Turning about the bone keeps each point's height along it, so `open` is the same either way; a layer that opens takes the path
-    // of the turned cuts.
-    if (twist) {
-        start.lerp(corner(turned(0, 0.5)), open); end.lerp(corner(turned(1, -0.5)), open);
-        thickness.copy(end).sub(start);
-        if (tile !== section) thickness.multiplyScalar(Math.min(1, Math.max(0, most / margin)));
+    // A tile that barely opens leans less with it, and lies flat where nothing opens (there its cuts cross, which says nothing of a lean);
+    // what is open across it stays whole (thinning that too left the first few degrees of a flush joint open).
+    if (tile !== section) {
+        const across = thickness.dot(facing);
+        thickness.addScaledVector(facing, -across).multiplyScalar(Math.min(1, Math.max(0, most / margin))).addScaledVector(facing, across);
     }
+    const open = Math.min(1, Math.max(0, thickness.dot(facing) / margin));
     const lift = 1e-6 - thickness.dot(facing);
     if (lift > 0) thickness.addScaledVector(facing, lift);
     const slope = Math.max(thickness.dot(facing), 0.3 * thickness.length());
-    // The layer holds both cuts whole, so the runs between their corners stay filled; one that barely opens lies flat on the first cut
-    // instead of spreading over a twist that shows nothing.
-    cuts[1] = turned(1, open - 1);
+    // The layer holds both cuts whole, so the runs between their corners stay filled.
     const slid = cuts.flatMap((cut, i) => cut.map(p => { const offset = p.clone().sub(i ? end : start); return offset.addScaledVector(thickness, -offset.dot(facing) / slope); }));
     const edge = (a: number, b: number, c: number, d: number) => [0, 4].reduce((sum, i) => sum.add(slid[i + b]).sub(slid[i + a]).add(slid[i + d]).sub(slid[i + c]), new Vector3()).multiplyScalar(0.25);
     const across = edge(0, 1, 2, 3), along = edge(0, 2, 1, 3), basis = new Matrix4().makeBasis(across, facing, along);
@@ -129,11 +144,16 @@ export function fitJointLayer(section: Box3, first: number, last: number, crossS
     const [w0, w1] = range([0, 1, ...cuts.flatMap((cut, i) => cut.map(p => i + p.clone().sub(i ? end : start).dot(facing) / slope))]);
     origin.addScaledVector(thickness, w0 * open);
     thickness.multiplyScalar(1 + (w1 - 1 - w0) * open);
-    // Narrowed across the hinge about the middle of the whole layer, so its tiles keep meeting.
-    const spread = [crossSection(first), crossSection(last)].flat().map(p => p.dot(hinge)), low = Math.min(...spread), width = Math.max(...spread) - low;
-    const narrow = width > 4 * inset ? 1 - 2 * inset / width : 1;
-    origin.addScaledVector(hinge, (narrow - 1) * (origin.dot(hinge) - low - width / 2));
-    for (const side of [across, along]) side.addScaledVector(hinge, (narrow - 1) * side.dot(hinge));
+    // Narrowed along the hinge and square to it about the middle of the whole layer's kept part, so its tiles keep meeting and no side
+    // lies in the plane of a neighbour's (one prism holds them all).
+    const whole = [crossSection(first), crossSection(last)].flatMap(quad => keptA.flatMap(a => keptC.map(c => point(quad, a, c))));
+    for (const axis of [hinge, normal.clone().cross(hinge).normalize()]) {
+        const spread = whole.map(p => p.dot(axis)), low = Math.min(...spread), width = Math.max(...spread) - low;
+        // Relative, so a small model's piece is not set back far enough to show the faces behind it (a bright line along the open seam).
+        const hair = inset * Math.max(size.x, size.z), narrow = width > 4 * hair ? 1 - 2 * hair / width : 1;
+        origin.addScaledVector(axis, (narrow - 1) * (origin.dot(axis) - low - width / 2));
+        for (const side of [across, along]) side.addScaledVector(axis, (narrow - 1) * side.dot(axis));
+    }
     const scale = tile.getSize(new Vector3());
     return new Matrix4().makeBasis(across.divideScalar(scale.x), thickness.divideScalar(scale.y), along.divideScalar(scale.z)).setPosition(origin)
         .multiply(new Matrix4().makeTranslation(-tile.min.x, -tile.min.y, -tile.min.z));

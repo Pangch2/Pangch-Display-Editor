@@ -5,6 +5,7 @@ import { matchesShortcut } from '../../controls/input/shortcuts';
 import { openWithAnimation, closeWithAnimation } from '../common/ui-open-close.js';
 import { animationSession } from '../../animation/animation-state';
 import { openAnimationExport } from './animation-export';
+import { rigJointPreviewMatrices } from '../../rig/rig-joint-preview';
 
 const dialog = document.createElement('dialog');
 dialog.id = 'summon-command-dialog';
@@ -155,8 +156,10 @@ async function renderCommands(): Promise<void> {
         deadline = performance.now() + 8;
       }
     }
-    commands = large ? await generateSummonCommandsAsync(loadedObjectGroup, exportMode, expand, current.signal)
-      : generateSummonCommands(loadedObjectGroup, exportMode, expand);
+    // With the joint preview on, joint pieces export filled as drawn.
+    const shown = rigJointPreviewMatrices(loadedObjectGroup);
+    commands = large ? await generateSummonCommandsAsync(loadedObjectGroup, exportMode, expand, current.signal, shown)
+      : generateSummonCommands(loadedObjectGroup, exportMode, expand, shown);
     if (current.signal.aborted) return;
     exportedCommands = commands;
     status.textContent = '';

@@ -32,6 +32,7 @@ overlay.innerHTML = `
       <main class="settings-content">
         <section class="settings-page" data-settings-content="general">
           <h3>일반 설정</h3>
+          <input id="settings-search" class="settings-search" type="search" placeholder="설정 검색" aria-label="설정 검색" autocomplete="off" spellcheck="false">
           <fieldset>
             <legend>인터페이스</legend>
             <label class="settings-row"><span>도구 패널</span><span class="settings-select"><select id="toolbar-position"><option value="top">위</option><option value="bottom">아래</option></select><span class="lucide-icon">&#xE06D;</span></span></label>
@@ -81,6 +82,7 @@ overlay.innerHTML = `
         </section>
         <section class="settings-page" data-settings-content="shortcuts" hidden>
           <h3>단축키</h3>
+          <input id="shortcut-search" class="settings-search" type="search" placeholder="동작 또는 키 검색" aria-label="단축키 검색" autocomplete="off" spellcheck="false">
           <div class="settings-shortcut-header"><span>동작</span><span>현재 키</span></div>
           <div id="settings-shortcut-list"></div>
           <div class="settings-shortcut-presets">
@@ -237,6 +239,44 @@ window.addEventListener('pde:shortcuts-changed', () => {
   });
 });
 
+// Spaces are ignored so "ctrl+d" finds "Ctrl + D" and "실행취소" finds "실행 취소".
+const searchText = (text: string) => text.toLowerCase().replace(/\s+/g, '');
+const settingsSearch = overlay.querySelector<HTMLInputElement>('#settings-search')!;
+const shortcutSearch = overlay.querySelector<HTMLInputElement>('#shortcut-search')!;
+
+// A matching legend keeps its whole fieldset; otherwise only matching rows stay.
+function filterSettings(): void {
+  const query = searchText(settingsSearch.value);
+  const has = (element: Element | null) => !!element && searchText(element.textContent!).includes(query);
+  overlay.querySelectorAll<HTMLFieldSetElement>('[data-settings-content="general"] fieldset').forEach(fieldset => {
+    const whole = has(fieldset.querySelector('legend'));
+    const rows = [...fieldset.querySelectorAll<HTMLElement>('.settings-row')];
+    rows.forEach(row => { row.hidden = !whole && !has(row); });
+    fieldset.hidden = !whole && (rows.length ? rows.every(row => row.hidden) : !has(fieldset));
+  });
+}
+
+// A matching category keeps all its shortcuts; rows match on their label and current keys.
+function filterShortcuts(): void {
+  const query = searchText(shortcutSearch.value);
+  let category: HTMLElement | undefined;
+  let wholeCategory = false;
+  for (const element of shortcutList.children as HTMLCollectionOf<HTMLElement>) {
+    const match = searchText(element.dataset.search ?? element.textContent!).includes(query);
+    if (element.classList.contains('settings-shortcut-category')) {
+      category = element;
+      wholeCategory = match;
+      element.hidden = true;
+    } else {
+      element.hidden = !wholeCategory && !match;
+      if (!element.hidden && category) category.hidden = false;
+    }
+  }
+}
+
+settingsSearch.addEventListener('input', filterSettings);
+shortcutSearch.addEventListener('input', filterShortcuts);
+
 function renderShortcuts(): void {
   const rows: HTMLElement[] = [];
   let currentCategory = '';
@@ -314,14 +354,17 @@ function renderShortcuts(): void {
       resetShortcuts(shortcut.id);
       renderShortcuts();
     });
+    row.dataset.search = `${shortcut.label} ${keyButton.textContent}`;
     row.append(Object.assign(document.createElement('span'), { textContent: shortcut.label }), keyButton, addButton, clearButton, resetButton);
     rows.push(row);
   });
   shortcutList.replaceChildren(...rows);
+  filterShortcuts();
   if (!presetMenu.hidden) void refreshPresetMenu();
 }
 
 renderShortcuts();
+if (import.meta.env.DEV) console.assert(!shortcutList.querySelector('[hidden]'), 'Empty shortcut search hid rows.');
 
 async function refreshPresetMenu(): Promise<void> {
   const defaultButton = Object.assign(document.createElement('button'), { type: 'button', textContent: '기본' });

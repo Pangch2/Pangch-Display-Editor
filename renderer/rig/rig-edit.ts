@@ -2,7 +2,9 @@ import { Matrix4, Quaternion, Vector3, type Group } from 'three/webgpu';
 import { getAllGroupChildren, getGroups, getGroupWorldMatrix, normalizePivotToVector3, shouldUseGroupPivot } from '../controls/grouping/group';
 import { applyTransformHistoryState, captureTransformState, recordStateChange, refreshHistory } from '../controls/undo-redo/scene-history';
 import { getInstanceMatrix, invalidateBatchBounds, objectRef, objectSlots, setInstanceMatrix, type ObjectBatch } from '../scene-store/object-access';
-import { captureRig, restoreRig, rigData, rigGroupBones, rigJointBone, rigRestWorlds } from './rig-data';
+import { removeAnimationTargets } from '../animation/animation-state';
+import type { AnimationData } from '../animation/animation-data';
+import { captureRig, restoreRig, rigData, rigGroupBones, rigJointBone, rigNodeIds, rigRestWorlds } from './rig-data';
 
 export function rigChanged(): void { window.dispatchEvent(new Event('pde:rig-changed')); }
 
@@ -11,7 +13,7 @@ const nearIdentity = (matrix: Matrix4) => matrix.elements.every((value, index) =
 /**
  * Starts an edit-mode rig change. follow() carries bound displays along their bones' rest moves, blended by weight like the skin
  * (in Blockbench a bone moved in edit mode carries its mesh), and groups with the bone all their displays share (rigGroupBones);
- * commit() records the rig, those displays and groups as one undo step.
+ * commit() records the rig, those displays and groups as one undo step, with the keys of deleted bones and nulls (as a deleted group's).
  */
 export function beginRigEdit(root: Group) {
     const before = captureRig(root);
@@ -73,13 +75,21 @@ export function beginRigEdit(root: Group) {
     const commit = (): void => {
         const after = captureRig(root);
         if (JSON.stringify(after) === JSON.stringify(before)) return;
+        const kept = rigNodeIds(root), removed = new Set(before.armatures.flatMap(armature => [...armature.bones, ...armature.nulls]).map(node => node.id).filter(id => !kept.has(id)));
+        let animation: { before: AnimationData; after: AnimationData } | undefined;
+        if (removed.size && root.userData.animation) {
+            const was = structuredClone(root.userData.animation as AnimationData);
+            removeAnimationTargets(root, removed);
+            animation = { before: was, after: structuredClone(root.userData.animation as AnimationData) };
+        }
         const afterTransform = moved.size || movedGroups.size ? captureTransformState(root, objectSlots(root, bound), groupIds) : undefined;
         recordStateChange({
-            before: { rig: before, transform: afterTransform && transform },
-            after: { rig: after, transform: afterTransform },
+            before: { rig: before, transform: afterTransform && transform, animation: animation?.before },
+            after: { rig: after, transform: afterTransform, animation: animation?.after },
             apply: state => {
                 restoreRig(root, state.rig);
                 if (state.transform) applyTransformHistoryState(root, state.transform);
+                if (state.animation) root.userData.animation = structuredClone(state.animation);
             },
             refresh: () => { if (afterTransform) refreshHistory(root); rigChanged(); }
         });

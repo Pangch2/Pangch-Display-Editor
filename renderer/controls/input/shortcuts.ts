@@ -1,7 +1,7 @@
 export const shortcutDefinitions = [
   { id: 'translate', category: '일반', label: '이동 도구', defaults: ['T'] },
   { id: 'rotate', category: '일반', label: '회전 도구', defaults: ['R'] },
-  { id: 'shear', category: '일반', label: 'Shear 도구', defaults: ['W'] },
+  { id: 'face', category: '일반', label: '면 변형 도구', defaults: ['W'] },
   { id: 'scale', category: '일반', label: '크기 도구', defaults: ['S'] },
   { id: 'toggleSpace', category: '일반', label: '로컬/월드 전환', defaults: ['X'] },
   { id: 'togglePivot', category: '일반', label: '피벗 중심/원점 전환', defaults: ['Z'] },

@@ -7,6 +7,7 @@ import {
 import * as GroupUtils from '../grouping/group';
 import { getInstanceMatrix, getInstancePivot, setInstanceMatrix, setInstancePivot, type ObjectBatch } from '../../scene-store/object-access';
 import { toMeshMap, type SelectionState } from '../selection/select';
+import { pseudoInvert } from '../transform/pseudo-invert';
 
 export interface ShearItem {
     mesh: ObjectBatch;
@@ -175,7 +176,7 @@ export function removeShearFromSelection(
 
                         getInstanceMatrix(mesh, instanceId, worldMatrix);
                         worldMatrix.premultiply(mesh.matrixWorld);
-                        invWorldMatrix.copy(worldMatrix).invert();
+                        pseudoInvert(invWorldMatrix.copy(worldMatrix));
                         setInstancePivot(mesh, instanceId, newWorldPos.applyMatrix4(invWorldMatrix));
                     }
                 }

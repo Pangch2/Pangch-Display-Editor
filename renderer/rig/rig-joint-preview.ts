@@ -8,7 +8,7 @@ import { rigJointMatrix, type RigJointDisplay } from './rig-pose';
 
 /**
  * Edit-mode joint preview: the GPU shows each joint piece filled for the bones' current bend while the scene keeps the modeled
- * piece, so saving, export, undo and editing never see the preview. Before a render a piece's row holds its preview and is marked
+ * piece, so saving, undo and editing never see the preview (summon export asks for it: rigJointPreviewMatrices). Before a render a piece's row holds its preview and is marked
  * for upload only when it changed; after the render the modeled matrix goes back without a mark, so the GPU keeps the preview.
  */
 let enabled = true;
@@ -65,6 +65,12 @@ function previews(root: Group): Map<string, Slot> {
         }
     }
     return wanted;
+}
+
+/** What the preview shows: each reshaped joint piece's instance matrix (in its batch); empty while the preview is off. */
+export function rigJointPreviewMatrices(root: Group): Map<string, Matrix4> {
+    root.updateWorldMatrix(true, true);
+    return new Map([...previews(root)].map(([id, slot]) => [id, slot.matrix]));
 }
 
 /** Right before a render: puts the previews in the rows that need an upload. Pair with endRigJointPreview. */

@@ -29,7 +29,7 @@ panel.insertAdjacentHTML('beforeend', `<div class="bone-panel-body">
     </div>
     <label class="bone-pick">선택 대상 <select class="pde-input" data-rig-pick title="3D 화면에서 클릭·영역 선택으로 고를 수 있는 대상">
         <option value="all">기본 (디스플레이·본)</option><option value="displays">디스플레이만</option><option value="bones">본만</option></select></label>
-    <label class="bone-pick" title="편집 모드에서 본을 굽힌 대로 관절 조각이 틈을 메운 모습을 보여 줍니다. 화면에만 보이며, 저장·내보내기에는 모델링한 모양이 그대로 쓰입니다.">관절 미리보기 (편집 모드) <input type="checkbox" data-rig-joint-preview></label>
+    <label class="bone-pick" title="편집 모드에서 본을 굽힌 대로 관절 조각이 틈을 메운 모습을 보여 줍니다. 켜 두면 소환 명령어 내보내기에도 이 모양이 쓰이고, 프로젝트 저장에는 모델링한 모양이 그대로 남습니다.">관절 미리보기 (편집 모드) <input type="checkbox" data-rig-joint-preview></label>
     <div class="bone-tree" role="tree" aria-label="본 계층"></div>
     <fieldset class="bone-properties"></fieldset>
     <section class="bone-binding" aria-label="바인딩"><strong>바인딩</strong>

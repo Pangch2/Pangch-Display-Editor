@@ -13,7 +13,6 @@ import {
     Group,
     Object3D,
     Matrix4,
-    type Plane,
     type PerspectiveCamera,
     Quaternion,
     Box3,
@@ -36,7 +35,7 @@ import * as CustomPivot from '../pivot/custom-pivot';
 import { initDrag, applyDeltaToSelection } from '../selection/drag';
 import { mergeInstanceIds } from '../selection/instance-ranges';
 import { initHandleKey, type HandleKeyState, type TransformToolbarControls } from '../input/handle-key';
-import { getShearDragDelta, getShearFixedFace } from './shear-drag';
+import { getFaceDragDelta, getFaceMatrix, getFacePose, pickBoxFace, type BoxFace } from './face-drag';
 import { getScaleFrame } from './scale-frame';
 import { isShortcutPressed } from '../input/shortcuts';
 import {
@@ -72,6 +71,7 @@ import type { GroupData } from '../grouping/group';
 import type { QueueItem } from '../vertex/vertex-swap';
 import * as VertexQueue from '../vertex/vertex-queue';
 import { flipObjectUuids, reflectGroups, resolveMirroredBlockNames, type FlipAxis } from '../transform/flip';
+import { pseudoInvert } from '../transform/pseudo-invert';
 import {
     applyLinkedMirrorDelta,
     getLinkedMirrorSelection,
@@ -393,7 +393,7 @@ function _getMultiSelectionPivotLocal(): Vector3 | undefined {
     if (!_isMultiSelection()) return undefined;
     const primaryWorld = _getPrimaryWorldMatrix(_TMP_MAT4_B);
     if (primaryWorld && selectionHelper) {
-        return selectionHelper.position.clone().applyMatrix4(primaryWorld.invert());
+        return selectionHelper.position.clone().applyMatrix4(pseudoInvert(primaryWorld));
     }
     return _multiSelectionOriginAnchorInitialLocalValid
         ? _multiSelectionOriginAnchorInitialLocal.clone()
@@ -405,7 +405,7 @@ function _setMultiAnchorInitial(worldPos: Vector3): void {
     _multiSelectionOriginAnchorInitialValid = true;
     const mat = _getPrimaryWorldMatrix(_TMP_MAT4_B);
     if (mat) {
-        _multiSelectionOriginAnchorInitialLocal.copy(worldPos).applyMatrix4(_TMP_MAT4_B.clone().invert());
+        _multiSelectionOriginAnchorInitialLocal.copy(worldPos).applyMatrix4(pseudoInvert(_TMP_MAT4_B.clone()));
         _multiSelectionOriginAnchorInitialLocalValid = true;
     } else {
         _multiSelectionOriginAnchorInitialLocalValid = false;
@@ -506,9 +506,19 @@ const dragInitialPosition = new Vector3();
 const dragInitialBoundingBox = new Box3();
 const dragStartPivotBaseWorld = new Vector3();
 let draggingMode: string | null = null;
-let isShearMode = false;
-let isShearDrag = false;
-let dragShearFace: Plane | null = null;
+let isFaceMode = false;
+let isFaceDrag = false;
+let selectedFace: BoxFace | null = null;
+let selectedFaceKey = '';
+// Face mode attaches the gizmo here, so the selection helper stays the pivot.
+const faceHelper = new Object3D();
+// The selection overlay outlines only this face while the face gizmo is shown.
+const faceOverlayMatrix = new Matrix4();
+const faceFrame = new Matrix4();
+const faceBox = new Box3();
+const faceDragFrame = new Matrix4();
+const faceDragBox = new Box3();
+const faceDragStart = new Vector3();
 let isGizmoBusy = false;
 let dragAnchorDirections: { x: boolean; y: boolean; z: boolean } = { x: true, y: true, z: true };
 let previousGizmoMode = 'translate';
@@ -530,10 +540,45 @@ let smartScaleCreationBefore: { objectUuids: Set<string>; groupIds: Set<string> 
 let _dragPreviewActive = false;
 let _dragSelectedIdsByMesh = new Map<ObjectBatch, Set<number>>();
 
-function getShearPreviewRotation(): Quaternion {
+function getAffinePreviewRotation(): Quaternion {
     const matrix = _TMP_MAT4_A.copy(dragInitialMatrix).invert()
         .premultiply(_pendingHelperMatrix).multiply(dragInitialSelectionMatrix);
     return Overlay.getRotationFromMatrix(matrix);
+}
+
+// The selection's box in its own (possibly sheared) frame: face mode picks and drags its faces.
+function getFaceFrameBox(frame: Matrix4, box: Box3): boolean {
+    if (!_getPrimaryWorldMatrix(frame)) frame.makeRotationFromQuaternion(_multiSelectionAccumulatedRotation).setPosition(selectionHelper!.position);
+    box.makeEmpty();
+    if (Math.abs(frame.determinant()) < 1e-12) return false;
+    const inverse = _TMP_MAT4_B.copy(frame).invert();
+    const singleGroupId = _getSingleSelectedGroupId();
+    if (singleGroupId) {
+        const groupBox = Overlay.getGroupLocalBoundingBox(singleGroupId);
+        if (!groupBox.isEmpty()) {
+            Overlay.unionTransformedBox3(box, groupBox, Overlay.getGroupWorldMatrixWithFallback(singleGroupId, _TMP_MAT4_A).premultiply(inverse));
+        }
+    } else {
+        for (const { mesh, instanceId } of getSelectedItems()) {
+            const localBox = Overlay.getInstanceLocalBox(mesh, instanceId);
+            if (localBox) Overlay.unionTransformedBox3(box, localBox, Overlay.getInstanceWorldMatrix(mesh, instanceId, _TMP_MAT4_A).premultiply(inverse));
+        }
+    }
+    return !box.isEmpty();
+}
+
+function getFaceSelectionKey(): string {
+    return [...currentSelection.groups, ...currentSelection.objects].join();
+}
+
+/** Puts the face gizmo on the picked face; false when there is none to show. */
+function placeFaceGizmo(): boolean {
+    if (getFaceSelectionKey() !== selectedFaceKey) selectedFace = null;
+    if (!selectedFace || !getFaceFrameBox(faceFrame, faceBox)) return false;
+    getFacePose(selectedFace, faceBox, faceFrame, faceHelper.position, faceHelper.quaternion);
+    faceHelper.updateMatrixWorld();
+    getFaceMatrix(selectedFace, faceBox, faceFrame, faceOverlayMatrix);
+    return true;
 }
 
 function getSmartScaleCreatedSelection(): { groups: Set<string>; objects: Map<ObjectBatch, Set<number>> } {
@@ -582,29 +627,30 @@ function snapFromStart(current: number, start: number, step: number): number {
 // Selection scale along each scale-frame axis: after a 90° turn a world-space handle scales another property axis.
 function getFrameAxisScale(selection: Matrix4, frame: Matrix4, out: Vector3): Vector3 {
     out.setFromMatrixScale(selection);
-    if (!selection.determinant()) return out;
+    // A flat or nearly flat selection measures ~0 off its plane, which would explode the drag gain: use its column scales.
+    if (Math.abs(selection.determinant()) <= 1e-6 * out.x * out.y * out.z) return out;
     const inverse = _TMP_VEC3_B.setFromMatrixScale(_TMP_MAT4_B.copy(selection).invert().multiply(frame));
     return out.set(1 / inverse.x, 1 / inverse.y, 1 / inverse.z);
 }
 
-function applyRelativeDragSnap(): void {
-    if (!selectionHelper || !transformControls) return;
+function applyRelativeDragSnap(target: Object3D | null = selectionHelper, start = dragInitialPosition, startQuaternion = dragInitialQuaternion): void {
+    if (!target || !transformControls) return;
     const fineAdjust = isShortcutPressed('fineAdjust');
     const positionStep = fineAdjust ? finePositionDragValue : positionDragValue;
     const scaleStep = fineAdjust ? fineScaleDragValue : scaleDragValue;
     if (transformControls.mode === 'translate' && positionStep !== null) {
         // Align snaps the gizmo onto the step grid; otherwise only the moved distance is stepped.
-        const origin = dragAlign ? _TMP_VEC3_B.set(0, 0, 0) : dragInitialPosition;
-        const delta = _TMP_VEC3_A.copy(selectionHelper.position).sub(origin);
-        if (currentSpace === 'local') delta.applyQuaternion(_TMP_QUAT_A.copy(dragInitialQuaternion).invert());
+        const origin = dragAlign ? _TMP_VEC3_B.set(0, 0, 0) : start;
+        const delta = _TMP_VEC3_A.copy(target.position).sub(origin);
+        if (currentSpace === 'local') delta.applyQuaternion(_TMP_QUAT_A.copy(startQuaternion).invert());
         for (const axis of ['x', 'y', 'z'] as const) {
             // Undragged axes keep their off-grid value instead of jumping.
             if (dragAlign && !transformControls.axis?.includes(axis.toUpperCase())) continue;
             delta[axis] = Math.round(delta[axis] / positionStep) * positionStep;
         }
-        if (currentSpace === 'local') delta.applyQuaternion(dragInitialQuaternion);
-        selectionHelper.position.copy(origin).add(delta);
-    } else if (transformControls.mode === 'scale' && (scaleDragValue !== null || fineScaleDragValue !== null)) {
+        if (currentSpace === 'local') delta.applyQuaternion(startQuaternion);
+        target.position.copy(origin).add(delta);
+    } else if (selectionHelper && transformControls.mode === 'scale' && (scaleDragValue !== null || fineScaleDragValue !== null)) {
         // The helper stores ratios; the drag setting is an increment of the actual selection scale.
         const scaleMatrix = _TMP_MAT4_A.copy(dragInitialSelectionMatrix);
         const primary = currentSelection.primary;
@@ -720,7 +766,8 @@ function syncDragSelectionMask(): void {
 
 function updateSelectionOverlay(notifySelection = true): void {
     if (notifySelection) syncDragSelectionMask();
-    Overlay.updateSelectionOverlay(scene, renderer, currentSelection, vertexQueue, isVertexMode, selectionHelper, selectedVertexKeys);
+    Overlay.updateSelectionOverlay(scene, renderer, currentSelection, vertexQueue, isVertexMode, selectionHelper, selectedVertexKeys,
+        transformControls?.object === faceHelper ? faceOverlayMatrix : null);
     if (!notifySelection) {
         window.dispatchEvent(new CustomEvent('pde:object-transform-changed', {
             detail: { selection: currentSelection, pivotWorld: selectionHelper?.position.clone(), pivotMode,
@@ -957,7 +1004,7 @@ function updateHelperPosition(): void {
             else tempMat.identity();
         }
 
-        const inv = _TMP_MAT4_B.copy(tempMat).invert();
+        const inv = pseudoInvert(_TMP_MAT4_B.copy(tempMat));
         localPos = gizmoPos.clone().applyMatrix4(inv);
     }
 
@@ -1012,8 +1059,10 @@ function updateHelperPosition(): void {
     }
 
     selectionHelper!.updateMatrixWorld();
-    if (!isVertexMode && !isRigJointLocked(loadedObjectGroup, currentSelection.objects)) {
-        transformControls!.attach(selectionHelper!);
+    const gizmoLocked = isVertexMode || isRigJointLocked(loadedObjectGroup, currentSelection.objects);
+    const faceShown = isFaceMode && !gizmoLocked && placeFaceGizmo();
+    if (!gizmoLocked && (!isFaceMode || faceShown)) {
+        transformControls!.attach(faceShown ? faceHelper : selectionHelper!);
     } else {
         transformControls!.detach();
     }
@@ -1485,6 +1534,8 @@ export function initGizmo({
         new MeshBasicMaterial({ visible: false })
     );
     scene.add(selectionHelper);
+    // TransformControls needs its object in the scene graph.
+    scene.add(faceHelper);
 
     const setupResult = setupGizmo(camera, renderer as Renderer, scene);
     transformControls = setupResult.transformControls;
@@ -1553,8 +1604,7 @@ export function initGizmo({
             }
             Overlay.prepareMultiSelectionDrag(currentSelection);
             draggingMode = transformControls!.mode;
-            isShearDrag = isShearMode && draggingMode === 'rotate' && !isPivotEditMode;
-            dragShearFace = null;
+            isFaceDrag = transformControls!.object === faceHelper;
             selectionTransformDirty = false;
             _dragPreviewActive = false;
             _dragTotalDeltaMatrix.identity();
@@ -1582,7 +1632,10 @@ export function initGizmo({
             }
             const scaleSourceMatrix = currentSpace === 'local' ? dragInitialSelectionMatrix : null;
             dragScaleFrame.copy(getScaleFrame(dragInitialMatrix, scaleSourceMatrix));
-            if (isShearDrag) transformControls!.rotationAngle = 0;
+            if (isFaceDrag) {
+                faceDragStart.copy(faceHelper.position);
+                getFaceFrameBox(faceDragFrame, faceDragBox);
+            }
 
             if (isPivotEditMode) {
                 dragStartPivotBaseWorld.copy(SelectionCenter('origin', false, _ZERO_VEC3));
@@ -1607,12 +1660,11 @@ export function initGizmo({
                 scaleSourceMatrix
             );
 
-            if (isShearDrag || ((blockbenchScaleMode || isSmartScaleEnabled()) && draggingMode === 'scale' && !isUniformScale)) {
+            if ((blockbenchScaleMode || isSmartScaleEnabled()) && draggingMode === 'scale' && !isUniformScale) {
                 dragInitialBoundingBox.makeEmpty();
 
                 selectionHelper!.updateMatrixWorld();
-                computeBlockbenchPivotFrame(selectionHelper!, isShearDrag ? 'local' : currentSpace,
-                    isShearDrag ? dragInitialSelectionMatrix : dragScaleFrame);
+                computeBlockbenchPivotFrame(selectionHelper!, currentSpace, dragScaleFrame);
 
                 const singleGroupId = _getSingleSelectedGroupId();
                 if (singleGroupId) {
@@ -1634,26 +1686,24 @@ export function initGizmo({
                         });
                     }
                 }
-                dragShearFace = isShearDrag
-                    ? getShearFixedFace(dragInitialPosition, dragInitialBoundingBox, dragInitialSelectionMatrix, transformControls!.pointStart)
-                    : null;
             }
 
         } else {
             selectionHelper!.updateMatrixWorld();
-            const changed = !(isShearDrag ? _pendingHelperMatrix : selectionHelper!.matrixWorld).equals(dragInitialMatrix);
+            const changed = !(isFaceDrag ? _pendingHelperMatrix : selectionHelper!.matrixWorld).equals(dragInitialMatrix);
             const smartScaleExtruded = endSmartScaleDrag();
             commitSelectionTransform();
 
-            if (draggingMode === 'rotate' && _isMultiSelection() && !currentSelection.primary) {
-                _multiSelectionAccumulatedRotation.copy(isShearDrag ? getShearPreviewRotation() : selectionHelper!.quaternion);
+            if ((draggingMode === 'rotate' || isFaceDrag) && _isMultiSelection() && !currentSelection.primary) {
+                _multiSelectionAccumulatedRotation.copy(isFaceDrag ? getAffinePreviewRotation() : selectionHelper!.quaternion);
             }
 
+            const faceDragged = isFaceDrag;
             draggingMode = null;
-            isShearDrag = false;
+            isFaceDrag = false;
             isUniformScale = false;
 
-            if (isPivotEditMode) {
+            if (isPivotEditMode && !faceDragged) {
                 const commitResult = CustomPivot.commitPivotEditFromDragEnd({
                     pivotWorldPos: selectionHelper!.position.clone(),
                     isMultiPivotEdit: _isMultiSelection(),
@@ -1699,7 +1749,8 @@ export function initGizmo({
                 }
             }
 
-            if (smartScaleExtruded) updateHelperPosition();
+            // A face drag reshapes the selection, so its pivot rotation and the face gizmo follow.
+            if (smartScaleExtruded || faceDragged) updateHelperPosition();
 
             if (selectionHelper) {
                 selectionHelper.scale.set(1, 1, 1);
@@ -1838,6 +1889,18 @@ export function initGizmo({
     // General change events also fire when a click merely starts dragging.
     transformControls.addEventListener('objectChange', (_event: object) => {
         if (transformControls!.dragging && _hasAnySelection()) {
+            if (isFaceDrag && selectedFace) {
+                applyRelativeDragSnap(faceHelper, faceDragStart, faceHelper.quaternion);
+                const displacement = _TMP_VEC3_A.subVectors(faceHelper.position, faceDragStart);
+                getFaceDragDelta(selectedFace, faceDragBox, faceDragFrame, displacement, _pendingHelperMatrix);
+                // The displacement comes back clamped, so the gizmo stays on the face.
+                faceHelper.position.copy(faceDragStart).add(displacement);
+                _pendingHelperMatrix.multiply(dragInitialMatrix);
+                selectionHelper!.position.setFromMatrixPosition(_pendingHelperMatrix);
+                selectionHelper!.updateMatrixWorld();
+                selectionTransformDirty = true;
+                return;
+            }
             selectionHelper!.updateMatrixWorld();
             if (selectionHelper!.matrixWorld.equals(dragInitialMatrix)
                 && _pendingHelperMatrix.equals(dragInitialMatrix)) return;
@@ -1882,40 +1945,6 @@ export function initGizmo({
             }
 
             selectionHelper!.updateMatrixWorld();
-            if (isShearDrag) {
-                const axis = transformControls!.rotationAxis.clone();
-                if (currentSpace === 'local' && ['X', 'Y', 'Z'].includes(transformControls!.axis!)) {
-                    const worldAxis = new Vector3().setComponent('XYZ'.indexOf(transformControls!.axis!), 1)
-                        .applyQuaternion(transformControls!.worldQuaternion);
-                    // Camera-aligned rings already report a world-space rotation axis.
-                    if (worldAxis.cross(transformControls!.eye).lengthSq() !== 0) {
-                        axis.applyQuaternion(transformControls!.worldQuaternionStart);
-                    }
-                }
-                getShearDragDelta(
-                    new Vector3().setFromMatrixPosition(dragInitialMatrix),
-                    axis,
-                    transformControls!.pointStart,
-                    transformControls!.rotationAngle,
-                    _pendingHelperMatrix,
-                    dragShearFace
-                );
-                if (currentSpace === 'local' && !dragShearFace && !_pendingHelperMatrix.equals(_identityMatrix)) {
-                    // Use the original sheared basis, as the scale gizmo does.
-                    const basis = _TMP_MAT4_A.copy(dragScaleFrame).multiply(_TMP_MAT4_B.copy(dragInitialMatrix).invert());
-                    _pendingHelperMatrix.premultiply(basis).multiply(basis.invert());
-                }
-                _pendingHelperMatrix.multiply(dragInitialMatrix);
-                selectionHelper!.position.setFromMatrixPosition(_pendingHelperMatrix);
-                selectionHelper!.quaternion.copy(dragInitialQuaternion);
-                if (currentSpace === 'local') {
-                    // Rebuilds after space/pivot changes must use this same selection-matrix rotation.
-                    selectionHelper!.quaternion.copy(getShearPreviewRotation());
-                }
-                selectionHelper!.updateMatrixWorld();
-                selectionTransformDirty = true;
-                return;
-            }
             if (isSmartScaleEnabled() && !selectionHelper!.matrixWorld.equals(previousHelperMatrix)) captureDragHistoryBefore();
             if (isSmartScaleEnabled() && updateSmartScaleDuringDrag(
                 selectionHelper!, scaleDirections, currentSelection, loadedObjectGroup, smartScaleCallbacks
@@ -1938,8 +1967,8 @@ export function initGizmo({
     });
 
     const handleKeyState: HandleKeyState = {
-        get isShearMode() { return isShearMode; },
-        set isShearMode(v) { isShearMode = v; },
+        get isFaceMode() { return isFaceMode; },
+        set isFaceMode(v) { isFaceMode = v; selectedFace = null; },
         get isVertexMode() { return isVertexMode; },
         set isVertexMode(v) { isVertexMode = v; },
         get currentSpace() { return currentSpace; },
@@ -2058,12 +2087,10 @@ export function initGizmo({
 
     transformControls.addEventListener('mouseDown', () => {
         dragControls.abortMarquee();
-        // A press on a gizmo handle is not a selection click, even when the pointer never moves.
-        mouseDownPos = null;
     });
 
     transformControls.addEventListener('objectChange', () => {
-        if (!(isShearDrag ? _pendingHelperMatrix : selectionHelper!.matrixWorld).equals(dragInitialMatrix)) {
+        if (!(isFaceDrag ? _pendingHelperMatrix : selectionHelper!.matrixWorld).equals(dragInitialMatrix)) {
             mouseDownPos = null;
         }
     });
@@ -2142,8 +2169,6 @@ export function initGizmo({
     renderer.domElement.addEventListener('pointerdown', (event: PointerEvent) => {
         if (isGizmoBusy) return;
         if (event.button !== 0) return;
-        // A press on the bone gizmo or a bone (rig/rig-view.ts) is not a selection click.
-        if (renderer.domElement.dataset.rigPointer) { mouseDownPos = null; return; }
         const headPainterTool = renderer.domElement.dataset.headPainterTool;
         if (headPainterTool && headPainterTool !== 'select') {
             mouseDownPos = null;
@@ -2210,7 +2235,7 @@ export function initGizmo({
                             vertexQueue
                         });
 
-                        if (!handled && transformControls!.mode === 'rotate' && !isShearMode) {
+                        if (!handled && transformControls!.mode === 'rotate') {
                             handled = processVertexRotate(selectedVertexKeys, {
                                 isVertexMode,
                                 gizmoMode: transformControls!.mode,
@@ -2276,6 +2301,8 @@ export function initGizmo({
             return;
         }
 
+        // A press on a bone, or one that moved the bone gizmo (rig/rig-view.ts), is not a selection click.
+        if (renderer.domElement.dataset.rigPointer) mouseDownPos = null;
         if (!mouseDownPos) return;
 
         if (!camera.matrixWorld.equals(cameraMatrixOnPointerDown)) {
@@ -2291,6 +2318,19 @@ export function initGizmo({
         mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
         mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
         raycaster.setFromCamera(mouse, camera);
+
+        // In face mode a plain click picks a face of the selection, or selects an object and picks its face at once.
+        const pickFace = (): boolean => {
+            if (!isFaceMode || isVertexMode || event.shiftKey || event.ctrlKey || event.metaKey || !_hasAnySelection()) return false;
+            const face = getFaceFrameBox(faceFrame, faceBox) ? pickBoxFace(raycaster.ray, faceBox, faceFrame) : null;
+            if (!face) return false;
+            selectedFace = face;
+            selectedFaceKey = getFaceSelectionKey();
+            updateHelperPosition();
+            updateSelectionOverlay();
+            return true;
+        };
+        if (pickFace()) return;
 
         Select.handleSelectionClick(raycaster, event, loadedObjectGroup, {
             onDeselect: resetSelectionAndDeselect,
@@ -2309,6 +2349,7 @@ export function initGizmo({
             },
             isVertexMode: isVertexMode
         });
+        pickFace();
     });
 
     window.addEventListener('pde:scene-updated', _handleSceneUpdated);

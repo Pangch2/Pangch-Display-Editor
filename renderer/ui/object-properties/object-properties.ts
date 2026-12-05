@@ -38,10 +38,11 @@ import { hexToRgb, openColorPicker, rgbToHex } from '../common/color-picker';
 import { isValidSpriteReference, openSpriteAtlasPicker, openSpritePicker, resolveSpriteReference } from '../common/sprite-atlas-picker';
 import { evaluateMathExpression } from '../../math-expression';
 import { normalizeTransformInput, turnMatrix } from './transform-input-value';
+import { pseudoInvert } from '../../controls/transform/pseudo-invert';
 import { isRigJointLocked, rigJointLockEvents } from '../../rig/rig-joint-preview';
 import { initDragAlignInput, initDragValueInput } from '../common/drag-value-input';
 import { renderModelTransform } from '../../animation/animation-state';
-import { getInstancePivot, hasInstanceHatData, objectRef, objectSlots, objectUuidAt, objectWorldMatrix, setInstancePivot, type ObjectBatch } from '../../scene-store/object-access';
+import { getInstancePivot, hasInstanceHatData, objectRef, objectSlots, objectUuidAt, objectWorldMatrix, setInstanceMatrix, setInstancePivot, type ObjectBatch } from '../../scene-store/object-access';
 
 const title = document.getElementById('details-title')!;
 const tabs = document.getElementById('project-tabs')!;
@@ -752,7 +753,7 @@ function renderMultiSelectionProperties(selection?: SelectionState, pivotWorld?:
     multiSelectionMatrix.identity().setPosition(pivot);
     const selectionMatrix = multiSelectionMatrix;
     const applyMatrix = (next: Matrix4): Matrix4 => {
-        const delta = next.clone().multiply(selectionMatrix.clone().invert());
+        const delta = next.clone().multiply(pseudoInvert(selectionMatrix.clone()));
         selectionMatrix.copy(next);
         applyDelta(delta);
         return selectionMatrix.clone();
@@ -870,7 +871,7 @@ function getScalePivot(localPivot: Vector3, localBox: { min: Vector3; max: Vecto
     return pivot;
 }
 
-function applySelectionDelta(deltaMatrix: Matrix4, target: PropertySelection): void {
+function applySelectionDelta(deltaMatrix: Matrix4, target: PropertySelection, instanceMatrix?: Matrix4): void {
     const meshToInstanceIds = new Map<ObjectBatch, number[]>();
     const add = (mesh: ObjectBatch, instanceId: number): void => {
         const ids = meshToInstanceIds.get(mesh) ?? [];
@@ -889,6 +890,8 @@ function applySelectionDelta(deltaMatrix: Matrix4, target: PropertySelection): v
         selectedGroupIds: 'group' in target ? new Set([target.groupId]) : undefined,
         loadedObjectGroup
     });
+    // A flat object has no delta to its next matrix (see applyObjectMatrix): write that matrix itself.
+    if (instanceMatrix && !('group' in target)) setInstanceMatrix(target.mesh, target.instanceId, instanceMatrix);
     applyLinkedMirrorDelta(
         loadedObjectGroup,
         deltaMatrix,
@@ -896,6 +899,21 @@ function applySelectionDelta(deltaMatrix: Matrix4, target: PropertySelection): v
         'group' in target ? new Set([target.groupId]) : new Set()
     );
     window.dispatchEvent(new CustomEvent('pde:scene-updated'));
+}
+
+/**
+ * Moves one object from its `current` to its `next` property matrix. A flat (singular) current matrix has no delta
+ * that reaches `next`, so the object is written directly and linked mirrors get the best-effort delta.
+ */
+function applyObjectMatrix(current: Matrix4, next: Matrix4, target: Extract<PropertySelection, { mesh: ObjectBatch }>): void {
+    const nextWorld = next.clone().premultiply(loadedObjectGroup.matrixWorld);
+    const delta = nextWorld.clone().multiply(pseudoInvert(current.clone().premultiply(loadedObjectGroup.matrixWorld)));
+    // Property matrix = root⁻¹ · batchWorld · instance · model⁻¹, so instance = batchWorld⁻¹ · root · next · model.
+    const instance = current.determinant() === 0
+        ? nextWorld.premultiply(target.mesh.matrixWorld.clone().invert())
+            .multiply(renderModelTransform(loadedObjectGroup, target.uuid, target.mesh, target.instanceId))
+        : undefined;
+    applySelectionDelta(delta, target, instance);
 }
 
 function getObjectPropertyMatrix(mesh: ObjectBatch, instanceId: number, modelTransform: Matrix4, out: Matrix4): Matrix4 {
@@ -939,7 +957,7 @@ function renderObject(mesh: ObjectBatch, instanceId: number, index: number, pivo
     const storedPivot = getInstancePivot(mesh, instanceId);
     const localPivot = (storedPivot?.clone() ?? pivotBase.clone()).applyMatrix4(modelTransform);
     if (pivotWorld) {
-        localPivot.copy(pivotWorld).applyMatrix4(loadedObjectGroup.matrixWorld.clone().invert()).applyMatrix4(matrix.clone().invert());
+        localPivot.copy(pivotWorld).applyMatrix4(loadedObjectGroup.matrixWorld.clone().invert()).applyMatrix4(pseudoInvert(matrix.clone()));
     }
 
     const transformSection = propertySection('transform', '변환');
@@ -968,13 +986,11 @@ function renderObject(mesh: ObjectBatch, instanceId: number, index: number, pivo
                 else if (rowIndex === 1) matrix.copy(turnMatrix(currentMatrix, new Euler().setFromQuaternion(quaternion), rotation));
                 else matrix.compose(position, quaternion.setFromEuler(rotation), scale);
                 let transformPivot = currentPivotWorld
-                    ?.clone().applyMatrix4(loadedObjectGroup.matrixWorld.clone().invert()).applyMatrix4(currentMatrix.clone().invert())
+                    ?.clone().applyMatrix4(loadedObjectGroup.matrixWorld.clone().invert()).applyMatrix4(pseudoInvert(currentMatrix.clone()))
                     ?? localPivot;
                 if (rowIndex === 2) transformPivot = getScalePivot(transformPivot, Overlay.getInstanceLocalBox(mesh, instanceId)?.applyMatrix4(modelTransform), axis, direction);
                 const nextMatrix = rowIndex === 0 ? matrix : keepPivotFixed(currentMatrix, matrix, transformPivot);
-                const currentWorld = currentMatrix.clone().premultiply(loadedObjectGroup.matrixWorld);
-                const nextWorld = nextMatrix.clone().premultiply(loadedObjectGroup.matrixWorld);
-                applySelectionDelta(nextWorld.multiply(currentWorld.invert()), { key: '', uuid, mesh, instanceId });
+                applyObjectMatrix(currentMatrix, nextMatrix, { key: '', uuid, mesh, instanceId });
             };
             row.append(rowIndex === 2
                 ? scaleInput(value, change, captureTransformHistory)
@@ -1004,12 +1020,10 @@ function renderObject(mesh: ObjectBatch, instanceId: number, index: number, pivo
         getObjectPropertyMatrix(mesh, instanceId, renderModelTransform(loadedObjectGroup, uuid, mesh, instanceId), matrix);
         const currentMatrix = matrix.clone();
         const transformPivot = currentPivotWorld
-            ?.clone().applyMatrix4(loadedObjectGroup.matrixWorld.clone().invert()).applyMatrix4(currentMatrix.clone().invert())
+            ?.clone().applyMatrix4(loadedObjectGroup.matrixWorld.clone().invert()).applyMatrix4(pseudoInvert(currentMatrix.clone()))
             ?? localPivot;
         keepPivotFixed(currentMatrix, nextMatrix, transformPivot, true);
-        const currentWorld = currentMatrix.clone().premultiply(loadedObjectGroup.matrixWorld);
-        const nextWorld = nextMatrix.clone().premultiply(loadedObjectGroup.matrixWorld);
-        applySelectionDelta(nextWorld.multiply(currentWorld.invert()), { key: '', uuid, mesh, instanceId });
+        applyObjectMatrix(currentMatrix, nextMatrix, { key: '', uuid, mesh, instanceId });
         return nextMatrix;
     }, captureTransformHistory);
     section.append(propertySection('matrix', matrixParts[0] as HTMLElement, ...matrixParts.slice(1)));
@@ -1683,10 +1697,10 @@ function renderGroup(groupId: string, group: GroupData, index: number, pivotWorl
     const groupRotation = new Euler().setFromQuaternion(groupQuaternion);
     const groupMatrix = group.matrix?.clone() ?? new Matrix4().compose(groupPosition, groupQuaternion, groupScale);
     const worldPivot = pivotWorld?.clone() ?? GroupUtils.normalizePivotToVector3(group.pivot) ?? new Vector3();
-    const localPivot = worldPivot.clone().applyMatrix4(groupMatrix.clone().invert());
+    const localPivot = worldPivot.clone().applyMatrix4(pseudoInvert(groupMatrix.clone()));
     const captureTransformHistory = () => capturePropertyTransformState([], new Set([groupId]));
     const commitMatrix = (next: Matrix4): void => {
-        const deltaMatrix = next.clone().multiply(groupMatrix.clone().invert());
+        const deltaMatrix = next.clone().multiply(pseudoInvert(groupMatrix.clone()));
         applySelectionDelta(deltaMatrix, { key: '', groupId, group });
         groupMatrix.copy(group.matrix ?? next);
     };
@@ -1728,7 +1742,7 @@ function renderGroup(groupId: string, group: GroupData, index: number, pivotWorl
                     ? groupMatrix.clone().scale(new Vector3(1, 1, 1).setComponent('xyz'.indexOf(axis), next / previousScale))
                     : rowIndex === 1 ? turnMatrix(groupMatrix, new Euler().setFromQuaternion(groupQuaternion), groupRotation)
                     : new Matrix4().compose(groupPosition, groupQuaternion.setFromEuler(groupRotation), groupScale);
-                let transformPivot = currentPivotWorld?.clone().applyMatrix4(groupMatrix.clone().invert()) ?? localPivot;
+                let transformPivot = currentPivotWorld?.clone().applyMatrix4(pseudoInvert(groupMatrix.clone())) ?? localPivot;
                 if (rowIndex === 2) transformPivot = getScalePivot(transformPivot, Overlay.getGroupLocalBoundingBox(groupId), axis, direction);
                 commitMatrix(keepPivotFixed(groupMatrix, nextMatrix, transformPivot));
             };
@@ -1758,7 +1772,7 @@ function renderGroup(groupId: string, group: GroupData, index: number, pivotWorl
     section.append(transformSection);
 
     const matrixParts = matrixInput(groupMatrix, nextMatrix => {
-        const transformPivot = currentPivotWorld?.clone().applyMatrix4(groupMatrix.clone().invert()) ?? localPivot;
+        const transformPivot = currentPivotWorld?.clone().applyMatrix4(pseudoInvert(groupMatrix.clone())) ?? localPivot;
         commitMatrix(keepPivotFixed(groupMatrix, nextMatrix, transformPivot, true));
         return groupMatrix.clone();
     }, captureTransformHistory);
@@ -1795,7 +1809,7 @@ function updateSection(section: Element, item: PropertySelection, pivotWorld?: V
         groupMatrices.get(section)?.copy(nextMatrix);
         nextMatrix.decompose(nextPosition, nextQuaternion, nextScale);
         nextPosition.copy(groupFloorAnchor(item.groupId, nextMatrix));
-        if (!previewDelta) pivot = (pivotWorld?.clone() ?? GroupUtils.normalizePivotToVector3(group.pivot) ?? new Vector3()).applyMatrix4(nextMatrix.clone().invert());
+        if (!previewDelta) pivot = (pivotWorld?.clone() ?? GroupUtils.normalizePivotToVector3(group.pivot) ?? new Vector3()).applyMatrix4(pseudoInvert(nextMatrix.clone()));
     } else {
         const uuid = objectUuidAt(loadedObjectGroup, item.mesh, item.instanceId) ?? '';
         const modelTransform = renderModelTransform(loadedObjectGroup, uuid, item.mesh, item.instanceId);
@@ -1814,7 +1828,7 @@ function updateSection(section: Element, item: PropertySelection, pivotWorld?: V
             else if (displayType === 'item_display') Overlay.getInstanceLocalBox(item.mesh, item.instanceId)?.getCenter(pivotBase);
             const storedPivot = getInstancePivot(item.mesh, item.instanceId);
             pivot = pivotWorld
-                ?.clone().applyMatrix4(loadedObjectGroup.matrixWorld.clone().invert()).applyMatrix4(nextMatrix.clone().invert())
+                ?.clone().applyMatrix4(loadedObjectGroup.matrixWorld.clone().invert()).applyMatrix4(pseudoInvert(nextMatrix.clone()))
                 ?? (storedPivot?.clone() ?? pivotBase).applyMatrix4(modelTransform);
         }
     }

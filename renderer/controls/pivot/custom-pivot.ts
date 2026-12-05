@@ -8,6 +8,7 @@ import {
 import * as GroupUtils from '../grouping/group';
 import { animationSession } from '../../animation/animation-state';
 import { getLinkedMirrorSelection, syncLinkedMirrorGroupPivot, syncLinkedMirrorPivot } from '../transform/mirroring';
+import { pseudoInvert } from '../transform/pseudo-invert';
 // @ts-ignore
 import * as Overlay from '../selection/overlay';
 import { getInstanceIsCustomPivot, getInstanceMatrix, getInstancePivot, hasInstanceHatData, objectUuidAt, setInstanceIsCustomPivot, setInstancePivot,
@@ -358,7 +359,7 @@ export function commitPivotEditFromDragEnd(params: CommitPivotEditParams): Commi
                 const firstId = Array.from(ids)[0];
                 getInstanceMatrix(mesh, firstId, instanceMatrix);
                 const worldMatrix = instanceMatrix.premultiply(mesh.matrixWorld);
-                const invWorldMatrix = worldMatrix.clone().invert();
+                const invWorldMatrix = pseudoInvert(worldMatrix.clone());
                 const localPivot = pivotWorldPos.clone().applyMatrix4(invWorldMatrix);
 
                 for (const id of ids) {

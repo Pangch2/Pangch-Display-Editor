@@ -50,7 +50,7 @@ interface PivotResetFlags {
     selectionAnchorMode: 'default' | 'center';
 }
 
-type GizmoMode = 'translate' | 'rotate' | 'scale' | 'shear';
+type GizmoMode = 'translate' | 'rotate' | 'scale' | 'face';
 export type TransformToolbarAction = GizmoMode | 'undo' | 'redo' | 'toggleScaleMode' | 'toggleSmartScale'
     | 'toggleVertex' | 'toggleSpace' | 'togglePivot' | 'toggleFineAdjust' | 'group' | 'duplicate' | 'deleteSelection';
 export interface TransformToolbarState {
@@ -74,7 +74,7 @@ export interface TransformToolbarControls {
 // ─── Public interface ─────────────────────────────────────────────────────────
 
 export interface HandleKeyState {
-    isShearMode: boolean;
+    isFaceMode: boolean;
     isVertexMode: boolean;
     currentSpace: 'world' | 'local';
     pivotMode: string;
@@ -186,13 +186,16 @@ export function initHandleKey(p: HandleKeyParams): TransformToolbarControls {
 
     const setGizmoMode = (mode: GizmoMode): void => {
         const controls = p.getTransformControls();
-        const currentMode = p.state.isShearMode ? 'shear' : controls.mode as GizmoMode;
+        const currentMode = p.state.isFaceMode ? 'face' : controls.mode as GizmoMode;
         if (mode === currentMode) return;
         p.state.previousGizmoMode = currentMode;
-        p.state.isShearMode = mode === 'shear';
-        controls.setMode(mode === 'shear' ? 'rotate' : mode);
-        if (p.state.isShearMode) console.log('Shear mode activated');
-        else if (currentMode === 'shear') console.log('Shear mode deactivated');
+        p.state.isFaceMode = mode === 'face';
+        controls.setMode(mode === 'face' ? 'translate' : mode);
+        // Face mode moves the gizmo onto a picked face (or hides it), so it must be re-attached.
+        if (p.state.isFaceMode || currentMode === 'face') {
+            p.updateHelperPosition();
+            p.updateSelectionOverlay();
+        }
     };
 
     // ── Inner key handler ────────────────────────────────────────────────────
@@ -235,8 +238,8 @@ export function initHandleKey(p: HandleKeyParams): TransformToolbarControls {
                 setGizmoMode('rotate');
                 resetHelperRotationForWorldSpace();
                 break;
-            case 'shear':
-                setGizmoMode(p.state.isShearMode ? p.state.previousGizmoMode as GizmoMode : 'shear');
+            case 'face':
+                setGizmoMode(p.state.isFaceMode ? p.state.previousGizmoMode as GizmoMode : 'face');
                 resetHelperRotationForWorldSpace();
                 break;
             case 'scale':
@@ -573,9 +576,9 @@ export function initHandleKey(p: HandleKeyParams): TransformToolbarControls {
                 if (before) recordTransformChange(p.loadedObjectGroup, before);
         }
 
-        const key = (['translate', 'rotate', 'shear', 'scale', 'previousGizmo', 'toggleSpace', 'togglePivot', 'removeShear', 'toggleScaleMode', 'toggleSmartScale', 'group', 'duplicate', 'knife', 'toggleVertex', 'toggleShading'] as ShortcutId[])
+        const key = (['translate', 'rotate', 'face', 'scale', 'previousGizmo', 'toggleSpace', 'togglePivot', 'removeShear', 'toggleScaleMode', 'toggleSmartScale', 'group', 'duplicate', 'knife', 'toggleVertex', 'toggleShading'] as ShortcutId[])
             .find(id => matchesShortcut(event, id));
-        if (key === 'previousGizmo' || key === 'shear') {
+        if (key === 'previousGizmo' || key === 'face') {
             event.preventDefault();
             if (event.repeat) return;
         }
@@ -662,7 +665,7 @@ export function initHandleKey(p: HandleKeyParams): TransformToolbarControls {
     return {
         executeTransformAction: action => executeAction(action, true),
         getTransformToolbarState: () => ({
-            mode: p.state.isShearMode ? 'shear' : p.getTransformControls().mode as GizmoMode,
+            mode: p.state.isFaceMode ? 'face' : p.getTransformControls().mode as GizmoMode,
             vertexMode: p.state.isVertexMode,
             blockbenchScale: blockbenchScaleMode,
             smartScale: isSmartScaleEnabled(),

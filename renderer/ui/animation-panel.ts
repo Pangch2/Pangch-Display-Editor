@@ -22,7 +22,7 @@ import { getObjectLabel } from './scene-panel/scene-panel-model';
 import { isSceneItemEnabled, setSceneItemEnabled } from '../controls/scene-visibility';
 import { record } from '../controls/undo-redo/undo-redo';
 import { findRigNode, rigNodeIds, type RigData } from '../rig/rig-data';
-import { selectRigNode } from '../rig/rig-view';
+import { selectRigNode, selectRigNodes, selectedRigNodes } from '../rig/rig-view';
 
 const button = document.getElementById('animation-button') as HTMLButtonElement;
 const panel = document.createElement('section');
@@ -240,7 +240,8 @@ filterControls.addEventListener('click', event => {
     if (action === 'reset') { targetFilter = undefined; nameFilter = ''; nameFilterInput.value = ''; keyframesOnlyInput.checked = true; }
     else {
         if (action === 'replace' || !targetFilter) targetFilter = new Set();
-        for (const id of selectionIds) if (root.userData.groups?.has(id) || root.userData.objectUuidToInstance?.has(id)) targetFilter.add(id);
+        const rigNodes = rigNodeIds(root);
+        for (const id of selectionIds) if (root.userData.groups?.has(id) || root.userData.objectUuidToInstance?.has(id) || rigNodes.has(id)) targetFilter.add(id);
     }
     timelineScroll.scrollTop = 0;
     syncAnimationPanel();
@@ -249,11 +250,12 @@ filterControls.addEventListener('click', event => {
 function syncTargetFilter(): void {
     const targets = filterControls.querySelector<HTMLElement>('.animation-filter-targets')!;
     targets.replaceChildren();
+    const rigNodes = rigNodeIds(root);
     for (const id of targetFilter ?? []) {
-        if (!root.userData.groups?.has(id) && !root.userData.objectUuidToInstance?.has(id)) { targetFilter!.delete(id); continue; }
+        if (!root.userData.groups?.has(id) && !root.userData.objectUuidToInstance?.has(id) && !rigNodes.has(id)) { targetFilter!.delete(id); continue; }
         const remove = document.createElement('button');
         remove.type = 'button';
-        const name = root.userData.groups?.get(id)?.name ?? getObjectLabel(root.userData, id) ?? root.userData.objectNames?.get(id) ?? id;
+        const name = root.userData.groups?.get(id)?.name ?? rigName(id) ?? getObjectLabel(root.userData, id) ?? root.userData.objectNames?.get(id) ?? id;
         remove.textContent = `${name} ×`;
         remove.title = `${name}: 필터에서 제거`;
         remove.setAttribute('aria-label', remove.title);
@@ -453,14 +455,17 @@ function selectedKeyEntries() {
 }
 
 function selectKeyParts(anchorMode: 'default' | 'center' = 'default'): void {
-    const groups = new Set<string>(), objects = new Set<string>();
-    const parts = new Set<string>();
+    const groups = new Set<string>(), objects = new Set<string>(), rig: string[] = [];
+    const parts = new Set<string>(), rigNodes = rigNodeIds(root);
     for (const track of animationData(root)?.tracks ?? []) {
         if (!selectedKeys.has(track.id)) continue;
         if (track.type === 'group') groups.add(track.id);
-        else {
+        else if (track.type === 'object') {
             if (!root.userData.objectUuidToInstance?.has(track.id)) continue;
             objects.add(track.id);
+        } else {
+            if (!rigNodes.has(track.id)) continue;
+            rig.push(track.id);
         }
         parts.add(track.id);
     }
@@ -472,7 +477,11 @@ function selectKeyParts(anchorMode: 'default' | 'center' = 'default'): void {
     const explicitPrimary: PrimarySelection | null = anchorMode === 'center' ? null : keepPrimary ? primary
         : groups.has(firstId) ? { type: 'group', id: firstId }
             : objects.has(firstId) ? { type: 'object', uuid: firstId } : null;
+    // The display selection's event drops the keys of parts it does not hold, bones too; they are selected right after, so keep the keys.
+    const keys = structuredClone(selectedKeys);
     root.userData.replaceSelectionWithGroupsAndObjects?.(groups, objects, { anchorMode, explicitPrimary });
+    if (rig.length || selectedRigNodes().length) selectRigNodes(rig, { keepDisplays: true });
+    selectedKeys = new Map([...keys].filter(([id]) => parts.has(id)));
 }
 
 function selectKey(id: string, tick: number, additive: boolean, preserve = false): void {
@@ -946,21 +955,26 @@ function renderAnimationRows(tracks: Map<string, AnimationTrack>): void {
     for (const entry of root.userData.sceneOrder ?? []) visit(entry.type, entry.id, 0);
     for (const [id, group] of groups) if (!group.parent) visit('group', id, 0);
     for (const id of refs.keys()) visit('object', id, 0);
-    // Bones and nulls follow the scene, nested by bone; a selected one shows even before its first key.
+    // Bones and nulls follow the scene, nested by bone; a selected one shows even before its first key. A bone shows while a row
+    // under it does, as a group does.
     for (const armature of (root.userData.rig as RigData | undefined)?.armatures ?? []) {
-        const visitRig = (parent: string | null, depth: number) => {
+        const visitRig = (parent: string | null, depth: number): boolean => {
+            let shown = false;
             for (const [type, node] of [...armature.bones.map(bone => ['bone', bone] as const), ...armature.nulls.map(point => ['null', point] as const)]) {
                 if (node.parent !== parent || visited.has(node.id)) continue;
                 visited.add(node.id);
                 const animated = !!tracks.get(node.id)?.keys.length;
-                if (filtering && matchesTargetFilter(node.id) && (!keyframesOnlyInput.checked || animated)) matchingRows.add(node.id);
-                timelineRows.push({ type, id: node.id, depth, animated, inheritedAnimation: selectionIds.has(node.id) });
-                if (type === 'bone') visitRig(node.id, depth + 1);
+                timelineRows.push({ type, id: node.id, depth, animated });
+                const below = type === 'bone' && visitRig(node.id, depth + 1);
+                if (below || (filtering ? matchesTargetFilter(node.id) && (!keyframesOnlyInput.checked || animated) : animated || selectionIds.has(node.id))) {
+                    matchingRows.add(node.id); shown = true;
+                }
             }
+            return shown;
         };
         visitRig(null, 0);
     }
-    timelineRows = timelineRows.filter(row => row.type === 'clip' || (filtering ? matchingRows.has(row.id) : row.animated || row.inheritedAnimation));
+    timelineRows = timelineRows.filter(row => row.type === 'clip' || matchingRows.has(row.id) || !filtering && (row.animated || row.inheritedAnimation));
     timelineTracks = filtering ? new Map([...tracks].filter(([id]) => matchesTargetFilter(id))) : tracks;
     renderedRows.clear(); rows.replaceChildren();
     rows.style.height = `${timelineRows.length * (graphMode ? graphHeight : 28)}px`;
@@ -1017,9 +1031,9 @@ function renderVisibleAnimationRows(): void {
         label.title = label.textContent;
         label.onclick = event => {
             selectedKeys.clear();
-            if (rigRow) { selectRigNode(id); syncAnimationPanel(); panel.focus(); return; }
             const additive = matchesPointerShortcut(event, 'multiSelect'), boxSelect = matchesPointerShortcut(event, 'boxSelect');
-            if (!(additive && boxSelect && selectPartRange(type, id))) selectPart(type, id, additive || boxSelect);
+            if (rigRow) selectRigNode(id, additive || boxSelect);
+            else if (!(additive && boxSelect && selectPartRange(type, id))) selectPart(type, id, additive || boxSelect);
             syncAnimationPanel(); panel.focus();
         };
         if (type === 'group') {
@@ -1382,16 +1396,20 @@ async function pasteKeys(): Promise<void> {
     const data = animationData(root)!;
     const first = copiedKeys.reduce((tick, entry) => Math.min(tick, entry.key.tick), Infinity);
     const target = new Set(copiedKeys.map(entry => entry.id)).size === 1 && selectionIds.size === 1 ? [...selectionIds][0] : undefined;
+    const rigNodes = rigNodeIds(root);
     const entries = copiedKeys.map(entry => ({ ...entry, id: target ?? entry.id,
         key: { ...structuredClone(entry.key), tick: animationSession(root).tick + (entry.key.tick - first) } }))
-        .filter(entry => root.userData.groups?.has(entry.id) || root.userData.objectUuidToInstance?.has(entry.id));
+        .filter(entry => root.userData.groups?.has(entry.id) || root.userData.objectUuidToInstance?.has(entry.id) || rigNodes.has(entry.id));
     if (!entries.length) return;
     if (entries.some(entry => !Number.isSafeInteger(entry.key.tick))) throw new Error('키프레임을 붙여넣을 수 있는 시간 범위를 초과했습니다.');
     const before = captureAnimationSnapshot(root)!;
     try {
         for (const entry of entries) {
             let track = data.tracks.find(track => track.id === entry.id);
-            if (!track) data.tracks.push(track = { type: root.userData.groups?.has(entry.id) ? 'group' : 'object', id: entry.id, keys: [] });
+            if (!track) data.tracks.push(track = { type: root.userData.groups?.has(entry.id) ? 'group' : !rigNodes.has(entry.id) ? 'object'
+                : findRigNode(root, entry.id)?.null ? 'null' : 'bone', id: entry.id, keys: [] });
+            // Bones and nulls have no model or texture to key.
+            if (track.type === 'bone' || track.type === 'null') { delete entry.key.properties; delete entry.key.texture; }
             const missing = (entry.key.channels ?? animationChannels).filter(channel => !track.keys.some(key => keyHasChannel(key, channel)));
             const node = animationSession(root).local.get(entry.id);
             if (entry.key.tick > 0 && missing.length && node) {
@@ -1423,6 +1441,8 @@ panel.addEventListener('keydown', event => {
                 .flatMap(track => visibleKeys(track).map(key => ({ id: track.id, tick: key.tick })));
             const selection = getSelectAllSceneSelection(root);
             root.userData.replaceSelectionWithGroupsAndObjects?.(selection.groups, selection.objects, { anchorMode: selection.anchorMode });
+            const rigNodes = rigNodeIds(root);
+            selectRigNodes(keys.map(key => key.id).filter(id => rigNodes.has(id)), { keepDisplays: true });
             setSelectedKeys(keys);
             syncAnimationPanel(); panel.focus();
         });
@@ -1587,7 +1607,7 @@ window.addEventListener('pde:animation-properties-updated', () => {
         if (row.dataset.clipId !== undefined) continue; // clip rows keep their 동작 label
         const id = row.dataset.id!;
         const group = root.userData.groups?.get(id);
-        const name = group ? group.name : getObjectLabel(root.userData, id) ?? root.userData.objectNames?.get(id) ?? id;
+        const name = group ? group.name : rigName(id) ?? getObjectLabel(root.userData, id) ?? root.userData.objectNames?.get(id) ?? id;
         const label = row.querySelector<HTMLElement>('.animation-part')!;
         if (label.textContent !== name) { label.textContent = name; label.title = name; }
     }

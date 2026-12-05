@@ -21,6 +21,7 @@ import {
 import { getBatchMatrixVersion, getInstanceCount, getInstanceHasHat, getInstanceMatrix, getInstanceValue, getInstanceValueVersion, hashInstanceRows, instanceValueSize,
     isObjectBatch } from '../../scene-store/object-access';
 import { ObjectBatch } from '../../scene-store/object-batch';
+import { thickenFlatMatrix } from '../transform/pseudo-invert';
 
 type BoundsNode = {
     box: Box3;
@@ -391,6 +392,7 @@ export function intersectSceneInstances(
                 shapeMatrix.setPosition(layout[0], 0, 0);
                 pickMesh.matrixWorld.multiply(shapeMatrix);
             }
+            thickenFlatMatrix(pickMesh.matrixWorld);
             intersections.length = 0;
             pickMesh.raycast(raycaster, intersections);
             for (const hit of intersections) {
@@ -532,6 +534,7 @@ export function getSceneRaycastObjects(root: Group, region?: Box3, grid?: { axis
         const headFaces = start % 3 === 0 && (!Number.isFinite(count) || count % 3 === 0) && orderedGroups && rigidVertices
             ? getHeadFaceBounds(geometry) : null;
         const boxes = headFaces?.boxes;
+        thickenFlatMatrix(matrix);
         const inverse = matrix.clone().invert();
         if (!geometry.boundingBox) geometry.computeBoundingBox();
         if (!geometry.boundingBox) return;
