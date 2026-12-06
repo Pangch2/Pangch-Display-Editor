@@ -6,7 +6,7 @@ export type Vec3 = [number, number, number];
  * A Blockbench armature bone. `origin` is where it turns, given like Blockbench in its parent's unrotated frame (its offset from the
  * parent's origin turns with the parent); `rotation` (degrees, ZYX like Blockbench) turns its own frame, and the bone points along its +Y.
  */
-export type RigBone = { id: string; name: string; parent: string | null; origin: Vec3; rotation: Vec3; length: number; width: number; color: number; joint?: RigJoint };
+export type RigBone = { id: string; name: string; parent: string | null; origin: Vec3; rotation: Vec3; length: number; width: number; color: number; joint?: RigJoint; hidden?: true };
 /**
  * A joint at this bone's origin (straight is this bone with no rotation of its own). A display weighted to this bone and its parent
  * only is the joint piece: at any bend it is sheared to bridge the gap the bend opens with a flat chamfer from where the parent's own
@@ -15,9 +15,12 @@ export type RigBone = { id: string; name: string; parent: string | null; origin:
  */
 export type RigJoint = { start: number; end: number };
 /** A Blockbench null object: never exported; with ikTarget (chain end bone) and ikSource (chain start bone) the chain reaches for it. */
-export type RigNull = { id: string; name: string; parent: string | null; position: Vec3; ikTarget?: string; ikSource?: string; ikPole?: string };
-/** weights: display uuid → bone id → weight. A display is one skinned "vertex": it follows the weighted blend of its bones' moves. */
-export type RigArmature = { id: string; name: string; bones: RigBone[]; nulls: RigNull[]; weights: Record<string, Record<string, number>> };
+export type RigNull = { id: string; name: string; parent: string | null; position: Vec3; ikTarget?: string; ikSource?: string; ikPole?: string; hidden?: true };
+/**
+ * weights: display uuid → bone id → weight. A display is one skinned "vertex": it follows the weighted blend of its bones' moves.
+ * hidden (here or on a node): the bone panel's eye, hiding it and what is under it in the viewport only, as a scene item's eye.
+ */
+export type RigArmature = { id: string; name: string; bones: RigBone[]; nulls: RigNull[]; weights: Record<string, Record<string, number>>; hidden?: true };
 export type RigData = { armatures: RigArmature[] };
 
 export const rigBoneColors = [0x6cb8ff, 0xffd34d, 0xff8a3d, 0x7ed957, 0xc58cff, 0xff7eb6, 0x4de0d0, 0xe0e0e0];
@@ -39,6 +42,13 @@ export function findRigNode(root: Group, id: string): { armature: RigArmature; b
 }
 
 /** Bone and null ids; these are animation targets next to groups and objects. */
+/** Hidden by the eye of the node, a bone above it or its armature: not drawn, clicked, box selected or selected by select all. */
+export function isRigNodeHidden(armature: RigArmature, node: RigBone | RigNull): boolean {
+    if (armature.hidden) return true;
+    for (let at: RigBone | RigNull | undefined = node; at; at = at.parent ? armature.bones.find(bone => bone.id === at!.parent) : undefined) if (at.hidden) return true;
+    return false;
+}
+
 export function rigNodeIds(root: Group): Set<string> {
     return new Set((root.userData.rig as RigData | undefined)?.armatures.flatMap(armature => [...armature.bones, ...armature.nulls].map(node => node.id)) ?? []);
 }
@@ -256,10 +266,22 @@ export function bindRigObjects(root: Group, armatureId: string, ids: Iterable<st
     return count;
 }
 
-/** The joint bone a display is the joint piece of: it is weighted to exactly that bone and its parent. */
+/** The joint bone a display is the joint piece of: it is weighted to exactly that bone and the bone across the joint (rigJointPartner). */
 export function rigJointBone(armature: RigArmature, weights: Record<string, number>): RigBone | undefined {
     const bound = Object.keys(weights).filter(id => weights[id] > 0);
-    return bound.length === 2 ? armature.bones.find(bone => bone.joint && bone.parent && bound.includes(bone.id) && bound.includes(bone.parent)) : undefined;
+    return bound.length === 2 ? armature.bones.find(bone => bone.joint && bound.includes(bone.id) && rigJointPartner(armature, bone, weights)) : undefined;
+}
+
+/**
+ * The bone across a joint from a joint piece: the joint bone's parent, or a sibling pointing away from it (a pelvis below a torso, both
+ * under one bone or both top-level), so either side can move alone and the piece still fills between them. Siblings pointing alike (two thighs) only blend.
+ */
+export function rigJointPartner(armature: RigArmature, bone: RigBone, weights: Record<string, number>): string | undefined {
+    const other = Object.keys(weights).find(id => weights[id] > 0 && id !== bone.id);
+    if (!other) return undefined;
+    if (other === bone.parent) return other;
+    const sibling = armature.bones.find(entry => entry.id === other && entry.parent === bone.parent), up = (node: RigBone) => new Vector3().setFromMatrixColumn(rigRestLocal(armature, node), 1);
+    return sibling && up(sibling).dot(up(bone)) < 0 ? other : undefined;
 }
 
 /** A copy of a display keeps its bone binding: its weights in every armature. */
@@ -386,6 +408,7 @@ export function setRigWeight(root: Group, boneId: string, ids: Iterable<string>,
 }
 
 const vector = (value: unknown): value is Vec3 => Array.isArray(value) && value.length === 3 && value.every(entry => typeof entry === 'number' && Number.isFinite(entry));
+const hiddenFlag = (value: unknown) => value === undefined || value === true;
 const text = (value: unknown, limit = 120): value is string => typeof value === 'string' && value.length > 0 && value.length <= limit;
 
 /** Validates a saved rig; drops weights of displays that are not in the project. */
@@ -395,18 +418,18 @@ export function validateRig(value: any, objects: Set<string>): asserts value is 
     const unique = (id: unknown) => { if (!text(id, 128) || ids.has(id)) throw new Error('잘못된 본 ID입니다.'); ids.add(id); };
     for (const armature of value.armatures) {
         if (!armature || !Array.isArray(armature.bones) || !Array.isArray(armature.nulls) || !armature.weights || typeof armature.weights !== 'object' || Array.isArray(armature.weights)
-            || !text(armature.name)) throw new Error('잘못된 아마추어입니다.');
+            || !text(armature.name) || !hiddenFlag(armature.hidden)) throw new Error('잘못된 아마추어입니다.');
         unique(armature.id);
         const bones = new Set<string>(), nulls = new Set<string>();
         for (const bone of armature.bones) {
             if (!bone || !text(bone.name) || !vector(bone.origin) || !vector(bone.rotation) || !(bone.length >= 0 && bone.length < 1e6) || !(bone.width >= 0 && bone.width < 1e6)
-                || !Number.isSafeInteger(bone.color)) throw new Error('잘못된 본입니다.');
+                || !Number.isSafeInteger(bone.color) || !hiddenFlag(bone.hidden)) throw new Error('잘못된 본입니다.');
             if (bone.joint !== undefined && !(bone.joint && typeof bone.joint.start === 'number' && typeof bone.joint.end === 'number'
                 && bone.joint.start >= 0 && bone.joint.end > bone.joint.start && bone.joint.end <= 180)) throw new Error('잘못된 관절 설정입니다.');
             unique(bone.id); bones.add(bone.id);
         }
         for (const point of armature.nulls) {
-            if (!point || !text(point.name) || !vector(point.position)) throw new Error('잘못된 Null 오브젝트입니다.');
+            if (!point || !text(point.name) || !vector(point.position) || !hiddenFlag(point.hidden)) throw new Error('잘못된 Null 오브젝트입니다.');
             unique(point.id); nulls.add(point.id);
         }
         const parents = new Map<string, string | null>(armature.bones.map((bone: RigBone) => [bone.id, bone.parent]));

@@ -156,7 +156,7 @@ async function renderCommands(): Promise<void> {
         deadline = performance.now() + 8;
       }
     }
-    // With the joint preview on, joint pieces export filled as drawn.
+    // With the joint preview on in bone mode, joint pieces export filled as drawn.
     const shown = rigJointPreviewMatrices(loadedObjectGroup);
     commands = large ? await generateSummonCommandsAsync(loadedObjectGroup, exportMode, expand, current.signal, shown)
       : generateSummonCommands(loadedObjectGroup, exportMode, expand, shown);

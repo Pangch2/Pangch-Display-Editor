@@ -1,7 +1,7 @@
 import { Box3, Matrix4, Quaternion, Vector3, type Group } from 'three/webgpu';
 import { armContact, boxCorners, fitJointLayer, jointPrismEnd, type RigJointDisplay } from './rig-joint-fill';
 import type { AnimationPose } from '../animation/animation-state';
-import { rigGroupBones, rigJointBone, rigRestWorlds, type RigArmature, type RigData, type RigNull } from './rig-data';
+import { rigGroupBones, rigJointBone, rigJointPartner, rigRestWorlds, type RigArmature, type RigData, type RigNull } from './rig-data';
 
 /** Bones and nulls as animation pose nodes: their shown pose while the preview poses them, else their rest pose. */
 export function rigPoseNodes(root: Group): Array<[string, { type: 'bone' | 'null'; parent: string | null; matrix: number[] }]> {
@@ -99,11 +99,14 @@ export type { RigJointDisplay } from './rig-joint-fill';
 export function rigJointMatrix(armature: RigArmature, id: string, display: (id: string) => RigJointDisplay | undefined,
     current: (id: string) => Matrix4 | undefined, rest: Map<string, Matrix4>): Matrix4 | undefined {
     const weights = armature.weights[id], child = weights && rigJointBone(armature, weights), own = child?.joint && display(id);
-    const parentRest = child && rest.get(child.parent!), childRest = child && rest.get(child.id);
-    const parentNow = child && current(child.parent!), childNow = child && current(child.id);
+    const partner = child ? rigJointPartner(armature, child, weights)! : '', childRest = child && rest.get(child.id);
+    // A sibling across the joint points away from the child (a pelvis below a torso): turned over about its x it points at it as a parent does.
+    const flip = !!child && partner !== child.parent;
+    const turnedOver = (matrix: Matrix4 | undefined) => flip && matrix ? matrix.clone().multiply(new Matrix4().makeRotationX(Math.PI)) : matrix;
+    const parentRest = turnedOver(child && rest.get(partner)), parentNow = turnedOver(child ? current(partner) : undefined), childNow = child && current(child.id);
     if (!child?.joint || !own || own.box.isEmpty() || !parentRest || !childRest || !parentNow || !childNow || parentRest.determinant() === 0) return undefined;
     // Joint pieces weighted differently share the bend evenly in weight order; pieces weighted alike are one layer.
-    const share = (entry: Record<string, number>) => Math.round(entry[child.id] / (entry[child.id] + entry[child.parent!]) * 1e6);
+    const share = (entry: Record<string, number>) => Math.round(entry[child.id] / Object.values(entry).reduce((sum, value) => sum + value, 0) * 1e6);
     const pieces = Object.entries(armature.weights).flatMap(([other, entry]) => {
         const shape = rigJointBone(armature, entry) === child && display(other);
         return shape && !shape.box.isEmpty() ? [{ shape, share: share(entry) }] : [];
@@ -148,7 +151,7 @@ export function rigJointMatrix(armature: RigArmature, id: string, display: (id: 
     // The child's displays are modeled on its rest pose; turned back to the straight pose (keeping its rest twist) they line up with the piece.
     const straighten = new Matrix4().makeTranslation(pivot.x, pivot.y, pivot.z).multiply(new Matrix4().makeRotationFromQuaternion(restTwist))
         .multiply(new Matrix4().extractRotation(parentRest)).multiply(new Matrix4().extractRotation(childRest).transpose()).multiply(fromPivot);
-    const arms = new Map<string, RigJointDisplay[]>([[child.parent!, []], [child.id, []]]);
+    const arms = new Map<string, RigJointDisplay[]>([[partner, []], [child.id, []]]);
     for (const [other, entry] of Object.entries(armature.weights)) {
         const bound = Object.keys(entry).filter(key => entry[key] > 0), shapes = bound.length === 1 && arms.get(bound[0]);
         const shape = shapes && display(other);
@@ -164,7 +167,7 @@ export function rigJointMatrix(armature: RigArmature, id: string, display: (id: 
         const sectionFrame = new Matrix4().makeBasis(u, pieceAxis, v);
         const toSection = sectionFrame.clone().invert().multiply(fromPivot);
         const section = new Box3().setFromPoints(layerCorners(toSection)), size = section.getSize(new Vector3());
-        const upper = armContact(arms.get(child.parent!)!, toSection, section, true);
+        const upper = armContact(arms.get(partner)!, toSection, section, true);
         const lower = armContact(arms.get(child.id)!, toSection.clone().multiply(straighten), section, false);
         if (upper && lower && Math.min(size.x, size.y, size.z) > 1e-9) {
             const edgeAngle = (quad: Vector3[]) => Math.atan2(quad[1].z - quad[0].z, quad[1].x - quad[0].x);
@@ -212,7 +215,7 @@ export function rigJointMatrix(armature: RigArmature, id: string, display: (id: 
     // opens beside an arm whose end is tilted; without arms it spans the faces of the whole stack of pieces, so each layer's share of
     // it starts where the layer is modeled (its own faces would shrink it to its share the moment the bend starts).
     const stack = new Box3().setFromPoints(pieces.flatMap(piece => boxCorners(piece.shape, toFrame)));
-    const parentArm = (sign: number) => armEnd(child.parent!, new Matrix4(), new Matrix4(), y => y >= extent.min.y - width / 2, ys => Math.min(...ys), sign)
+    const parentArm = (sign: number) => armEnd(partner, new Matrix4(), new Matrix4(), y => y >= extent.min.y - width / 2, ys => Math.min(...ys), sign)
         ?? [sign > 0 ? extent.max.x : extent.min.x, stack.min.y];
     const childArm = (sign: number) => armEnd(child.id, new Matrix4().makeRotationFromQuaternion(twist), straighten, y => y <= extent.max.y + width / 2, ys => Math.max(...ys), sign)
         ?? [sign > 0 ? extent.max.x : extent.min.x, stack.max.y];

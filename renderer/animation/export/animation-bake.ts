@@ -1,4 +1,4 @@
-import { Matrix4, Quaternion, Vector3, type Group } from 'three/webgpu';
+import { Box3, Matrix4, Quaternion, Vector3, type Group } from 'three/webgpu';
 import { activeAnimation, animationClips, animationTimelineEnd, minecraftTransformParts, sampleTrack, ticksPerSecond, transformMatrix, type AnimationTransform } from '../animation-data';
 import type { DisplayTransformParts } from '../display-transformation';
 import { animationProjectData, animationSession, previewAnimation, selectAnimationClip, setAnimationEnabled } from '../animation-state';
@@ -18,9 +18,9 @@ export type BakedClip = { name: string; loopMode: 'once' | 'hold' | 'loop'; loop
 /** parts: the passenger indices that have entries, ascending. passengers: how many the root carries. */
 export type BakedAnimation = { clips: BakedClip[]; parts: number[]; passengers?: number };
 
-/** keys: the texts of the keys bakePart writes; texts: every key's text. */
+/** keys: the texts of the keys bakePart writes; texts: every key's text. box: the model's box where the transformation applies, when known. */
 export type BakedSample = { id: string; signature: string; entity: Compound; transformation: SnbtValue; pose: string; matrix?: AnimationTransform;
-    keys: Map<string, string>; texts: Map<string, string> };
+    keys: Map<string, string>; texts: Map<string, string>; box?: Box3 };
 
 // Matrix-element error below which a step counts as smooth, or as the same motion (blocks for translation).
 const tolerance = 0.002;
@@ -83,7 +83,7 @@ function sameSnbt(a: SnbtValue | undefined, b: SnbtValue | undefined): boolean {
 
 const quotedKeys = new Map<string, string>();
 
-export function bakeSample(entity: Compound, previous: BakedSample | undefined, floats: Map<number, string>): BakedSample {
+export function bakeSample(entity: Compound, previous: BakedSample | undefined, floats: Map<number, string>, box?: Box3): BakedSample {
     if (previous && sameSnbt(entity, previous.entity)) return previous;
     // An unchanged value keeps the previous sample's text.
     const texts = new Map<string, string>();
@@ -104,7 +104,7 @@ export function bakeSample(entity: Compound, previous: BakedSample | undefined, 
     if (previous?.signature === signature) return previous;
     const { id, transformation = identity } = entity;
     return { id: String(id), signature, entity, transformation, pose: texts.get('transformation') ?? stringifySnbt(transformation, floats),
-        matrix: numericTransform(transformation), keys, texts };
+        matrix: numericTransform(transformation), keys, texts, box };
 }
 
 function setKey(entry: BakedEntry, key: string, sample: BakedSample): void {
@@ -321,19 +321,21 @@ function bakePrepared({ samples, ticks, snap, forced, base, linear }: PreparedPa
     return { entries, starts: steps.map(step => step.index) };
 }
 
-// A display's box in its own space. shortcut: an item model larger than a block is measured as a block, use its real bounds if its error shows.
-function cornerRange({ id, entity }: BakedSample): [number, number] {
-    if (id.endsWith('block_display')) return [0, 1];
-    if (!id.endsWith('text_display')) return [-0.5, 0.5];
+const blockBox = new Box3(new Vector3(0, 0, 0), new Vector3(1, 1, 1)), itemBox = new Box3(new Vector3(-.5, -.5, -.5), new Vector3(.5, .5, .5));
+// A display's box in its own space: its model's (a player head is half a block), else a block, a one-block item or a text line.
+function cornerRange({ id, entity, box }: BakedSample): Box3 {
+    if (box) return box;
+    if (id.endsWith('block_display')) return blockBox;
+    if (!id.endsWith('text_display')) return itemBox;
     // A text line is at most line_width pixels of 1/40 block, centered on the origin.
     const half = (snbtNumber(entity.line_width) ?? 200) / 80;
-    return [-half, half];
+    return new Box3(new Vector3(-half, -half, -half), new Vector3(half, half, half));
 }
 
 /** True when every corner of the box stays within `limit` blocks between two column-major matrices. */
-function cornersWithin(a: ArrayLike<number>, b: ArrayLike<number>, [low, high]: [number, number], limit: number): boolean {
+function cornersWithin(a: ArrayLike<number>, b: ArrayLike<number>, { min, max }: Box3, limit: number): boolean {
     for (let corner = 0; corner < 8; corner++) {
-        const x = corner & 1 ? high : low, y = corner & 2 ? high : low, z = corner & 4 ? high : low;
+        const x = corner & 1 ? max.x : min.x, y = corner & 2 ? max.y : min.y, z = corner & 4 ? max.z : min.z;
         const dx = (a[0] - b[0]) * x + (a[4] - b[4]) * y + (a[8] - b[8]) * z + a[12] - b[12];
         const dy = (a[1] - b[1]) * x + (a[5] - b[5]) * y + (a[9] - b[9]) * z + a[13] - b[13];
         const dz = (a[2] - b[2]) * x + (a[6] - b[6]) * y + (a[10] - b[10]) * z + a[14] - b[14];
@@ -462,9 +464,9 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
                 await pause();
                 signal?.throwIfAborted();
                 summon ??= generateSummonCommands(root, 'datapack', expandRoot);
-                const entities = summonPassengerEntities(root);
+                const boxes: (Box3 | undefined)[] = [], entities = summonPassengerEntities(root, boxes);
                 if ((count ??= entities.length) !== entities.length) throw new Error('애니메이션 도중 내보내는 디스플레이 수가 달라져 내보낼 수 없습니다.');
-                entities.forEach((entity, part) => (parts[part] ??= []).push(bakeSample(entity, parts[part]?.[ticks.length - 1], floats)));
+                entities.forEach((entity, part) => (parts[part] ??= []).push(bakeSample(entity, parts[part]?.[ticks.length - 1], floats, boxes[part])));
                 ticks.push(gameTick);
             }
             sampled.push({ ticks, parts });

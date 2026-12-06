@@ -1,22 +1,29 @@
-import { Box3, BufferGeometry, Float32BufferAttribute, LineBasicNodeMaterial, Matrix4, Object3D, Quaternion, Vector3, type Camera, type Group, type Renderer, type Scene } from 'three/webgpu';
+import { Box3, BufferGeometry, Float32BufferAttribute, LineBasicNodeMaterial, Matrix4, Object3D, Quaternion, Raycaster, StorageBufferAttribute, Vector3, type Camera, type Group, type OrthographicCamera, type Renderer,
+    type Scene } from 'three/webgpu';
 import type { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { setupGizmo } from '../controls/gizmo/gizmo-setup';
 import { readGizmoDragValues } from '../controls/gizmo/drag-values';
 import { isShortcutPressed, matchesPointerShortcut } from '../controls/input/shortcuts';
-import { currentSelection } from '../controls/selection/select';
+import { currentSelection, isInstanceRendered } from '../controls/selection/select';
+import { Break, Fn, If, Loop, attribute, bool, int, mat4, max, min, positionGeometry, select, storage, uniform, varying, vec2, vec3, vec4 } from 'three/tsl';
+import { batchRayCandidates } from '../controls/selection/instance-raycast';
+import { getBatchMatrixVersion, getInstanceCount, getInstanceLocalBox, getInstanceValueVersion, getInstanceWorldMatrix, objectBatches, objectUuidAt } from '../scene-store/object-access';
+import { entityVisibleAttributeName } from '../entity-material';
 import { OverlayBatch } from '../gpu-draw/overlay-batch';
 import { recordStateChange, refreshHistory } from '../controls/undo-redo/scene-history';
 import { animationSession, captureAnimationSnapshot, previewAnimation, recordAnimationTransform, restoreAnimationSnapshot, type AnimationSnapshot } from '../animation/animation-state';
-import { copyRigNodes, findRigNode, pasteRigNodes, removeRigNode, rigBoneColors, rigDescendants, rigRestWorlds, setRigRestWorld,
-    type RigArmature, type RigBone, type RigClip, type RigData } from './rig-data';
+import { copyRigNodes, findRigNode, isRigNodeHidden, pasteRigNodes, removeRigNode, rigBoneColors, rigDescendants, rigRestWorlds, setRigRestWorld,
+    type RigArmature, type RigBone, type RigClip, type RigData, type RigNull } from './rig-data';
 import { beginRigEdit, editRig, type RigEdit } from './rig-edit';
 
 let boneMode = false;
-/** Selected bones, nulls or armatures in click order; the last bone or null anchors the gizmo. */
+/** Selected bones, nulls or armatures in click order; the first (the primary, as the editor's) anchors the gizmo and fills the panel. */
 let selection: string[] = [];
+/** Box select and select all put the gizmo at the middle of a multiple selection, as the editor's 'center' anchor mode. */
+let anchorCenter = false;
 let objectsSelected = false;
 let clipboard: RigClip | undefined;
-let view: { root: Group; renderer: Renderer; getCamera: () => Camera; controls: TransformControls; editor: TransformControls; proxy: Object3D; lines: OverlayBatch; signature: string } | undefined;
+let view: { root: Group; renderer: Renderer; getCamera: () => Camera; controls: TransformControls; editor: TransformControls; proxy: Object3D; lines: OverlayBatch; signature: string; covers: string } | undefined;
 
 export const isBoneMode = () => boneMode;
 /** What a viewport click or box select in bone mode may pick: both (the default), only displays, or only bones and nulls. */
@@ -24,7 +31,15 @@ export type RigPickFilter = 'all' | 'displays' | 'bones';
 let pickFilter: RigPickFilter = 'all';
 export const rigPickFilter = () => pickFilter;
 export function setRigPickFilter(filter: RigPickFilter): void { pickFilter = filter; }
-export const selectedRigNode = (): string | null => selection[selection.length - 1] ?? null;
+/** How bone mode draws bones and nulls: over everything (the default), hidden where a display covers them as with a depth test, or not at all. */
+export type RigOverlayMode = 'all' | 'occlusion' | 'off';
+let overlayMode: RigOverlayMode = 'all';
+export const rigOverlayMode = () => overlayMode;
+export function setRigOverlayMode(mode: RigOverlayMode): void { overlayMode = mode; }
+/** Drawn at this root-space point (selected ones draw over the displays), so a viewport click or box select can pick it there. */
+const isShownAt = (armature: RigArmature, node: RigBone | RigNull, point: Vector3) => overlayMode !== 'off' && !isRigNodeHidden(armature, node)
+    && (selection.includes(node.id) || !occluded(point, node.id));
+export const selectedRigNode = (): string | null => selection[0] ?? null;
 export const selectedRigNodes = (): readonly string[] => selection;
 
 export function setBoneMode(enabled: boolean): void {
@@ -37,13 +52,14 @@ export function setBoneMode(enabled: boolean): void {
 
 const rigOf = (root: Group) => (root.userData.rig as RigData | undefined)?.armatures ?? [];
 const isNode = (id: string) => { const found = view && findRigNode(view.root, id); return !!(found?.bone || found?.null); };
-const anchorId = (): string | undefined => [...selection].reverse().find(isNode);
+const anchorId = (): string | undefined => selection.find(isNode);
 
 /** Picking bones or nulls clears the display selection, as a Blockbench selection holds one kind; toggling one in or out keeps it. */
-export function selectRigNodes(ids: readonly string[], { toggle = false, keepDisplays = toggle } = {}): void {
+export function selectRigNodes(ids: readonly string[], { toggle = false, keepDisplays = toggle, center = false } = {}): void {
     if (!view) return;
     const valid = ids.filter(id => findRigNode(view!.root, id));
     selection = toggle ? [...selection.filter(id => !valid.includes(id)), ...valid.filter(id => !selection.includes(id))] : [...new Set(valid)];
+    anchorCenter = center || (toggle && anchorCenter);
     if (!keepDisplays && valid.some(isNode)) {
         (view.root.userData.resetSelection as (() => void) | undefined)?.();
         objectsSelected = false;
@@ -55,10 +71,11 @@ export function selectRigNodes(ids: readonly string[], { toggle = false, keepDis
 
 export function selectRigNode(id: string | null, toggle = false): void { selectRigNodes(id ? [id] : [], { toggle }); }
 
-/** Select all with bones selected: every bone and null. */
+/** Select all with bones selected: every bone and null not hidden. */
 export function rigSelectAll(): boolean {
     if (!view || !boneMode || !selection.some(isNode)) return false;
-    selectRigNodes(rigOf(view.root).flatMap(armature => [...armature.bones, ...armature.nulls].map(node => node.id)));
+    selectRigNodes(rigOf(view.root).flatMap(armature => [...armature.bones, ...armature.nulls].filter(node => !isRigNodeHidden(armature, node)).map(node => node.id)),
+        { center: true });
     return true;
 }
 
@@ -77,6 +94,9 @@ function selectedTops(): Map<RigArmature, string[]> {
     }
     return result;
 }
+
+/** The selected bones and nulls under no other selected node: what a drag in the bone panel moves. */
+export const selectedRigTops = (): string[] => view ? [...selectedTops().values()].flat() : [];
 
 /** Forgets copied bones once displays are copied, so paste brings back whatever was copied last. */
 export function clearRigClipboard(): void { clipboard = undefined; }
@@ -155,6 +175,8 @@ function syncGizmo(): void {
     const world = posedWorlds(view.root).get(anchor)!;
     view.root.updateWorldMatrix(true, false);
     new Matrix4().multiplyMatrices(view.root.matrixWorld, world).decompose(view.proxy.position, view.proxy.quaternion, view.proxy.scale);
+    // shortcut: the middle is measured again on each sync, so it can shift after a turn about it; keep it through drags if that shows.
+    if (anchorCenter && selection.filter(isNode).length > 1) rigSelectionBox()?.getCenter(view.proxy.position);
     view.proxy.updateMatrixWorld(true);
     // In edit mode the scale tool sizes bones (length and width) and nulls only move; animation keys may rotate and scale both.
     // The editor's gizmo (toolbar, shortcuts) owns the tool and space; the bone gizmo follows it.
@@ -168,44 +190,150 @@ function syncGizmo(): void {
 const boneRing = (bone: RigBone, world: Matrix4) => [[1, 0], [0, 1], [-1, 0], [0, -1]]
     .map(([x, z]) => new Vector3(x * bone.width / 2, bone.length * .15, z * bone.width / 2).applyMatrix4(world));
 
-const tip = new Vector3();
+const raycaster = new Raycaster(), eye = new Vector3(), forward = new Vector3(), inverse = new Matrix4(), box = new Box3(), from = new Vector3(), way = new Vector3();
+const candidates: number[] = [];
+/**
+ * Occlusion, a depth test against the displays' boxes in which the boxes holding a root-space point let it through: it is covered
+ * when the way to it passes wholly through a box before it, unless that display makes up the bone's own part (letsThrough). So a
+ * bone shows inside its display and its joints but not behind any other, touching or not. The line shader (lineShown) does the same per pixel.
+ */
+function occluded(local: Vector3, node?: string): boolean {
+    if (overlayMode !== 'occlusion') return false;
+    const { root, getCamera } = view!, camera = getCamera(), point = local.clone().applyMatrix4(root.matrixWorld);
+    camera.getWorldPosition(eye); camera.getWorldDirection(forward);
+    // An orthographic view looks along one direction from its plane, a perspective one from the eye.
+    const ortho = (camera as OrthographicCamera).isOrthographicCamera, origin = ortho ? point.clone().addScaledVector(forward, forward.dot(eye) - forward.dot(point)) : eye;
+    raycaster.set(origin, ortho ? forward : point.clone().sub(eye).normalize());
+    const far = raycaster.far = origin.distanceTo(point), parents = boneParents(root), bone = node !== undefined && parents.has(node) ? node : undefined;
+    for (const batch of objectBatches(root)) for (const id of batchRayCandidates(batch, raycaster, candidates)) {
+        if (!isInstanceRendered(batch, id) || !getInstanceLocalBox(batch, id, box) || !getInstanceWorldMatrix(batch, id, inverse).determinant()) continue;
+        inverse.invert();
+        from.copy(origin).applyMatrix4(inverse); way.copy(point).applyMatrix4(inverse).sub(from);
+        let enter = 0, exit = 1;
+        for (const axis of ['x', 'y', 'z'] as const) {
+            if (!way[axis]) { if (from[axis] < box.min[axis] || from[axis] > box.max[axis]) exit = -1; continue; }
+            const a = (box.min[axis] - from[axis]) / way[axis], b = (box.max[axis] - from[axis]) / way[axis];
+            enter = Math.max(enter, Math.min(a, b)); exit = Math.min(exit, Math.max(a, b));
+        }
+        // A box holding the point is left at it; one left before it (beyond float error, as on a face the point lies on) covers it.
+        if (enter <= exit && exit * far < far - 1e-3 && !(bone && letsThrough(boundBones(root, objectUuidAt(root, batch, id)), bone, parents))) return true;
+    }
+    return false;
+}
+
+const boneParents = (root: Group) => new Map(rigOf(root).flatMap(armature => armature.bones.map(bone => [bone.id, bone.parent] as const)));
+/** The bones a display is weighted to, heaviest first. shortcut: occlusion reads the first two; give the boxes more slots if three-bone displays show. */
+function boundBones(root: Group, uuid: string | undefined): string[] {
+    for (const armature of rigOf(root)) {
+        const weights = uuid === undefined ? undefined : armature.weights[uuid];
+        if (weights) return Object.keys(weights).filter(id => weights[id] > 0).sort((a, b) => weights[b] - weights[a]).slice(0, 2);
+    }
+    return [];
+}
+/** A display weighted to the bone, its parent or a child of it makes up the bone's part with its joints, so it does not cover the bone. */
+const letsThrough = (bound: string[], bone: string, parents: Map<string, string | null>) =>
+    bound.some(id => id === bone || id === parents.get(bone) || parents.get(id) === bone);
+/** Bones by 1-based slot for the line shader, which matches the bones of a line against those of a box. */
+const boneSlots = (root: Group) => new Map(rigOf(root).flatMap(armature => armature.bones).map((bone, index) => [bone.id, index + 1]));
+
+/**
+ * Occlusion per pixel on the GPU: each line fragment runs occluded()'s test against every shown display's box, stored as its
+ * world-to-box matrix (4 columns), min, max and its bones (slots of its two bones and their parents, 0 for none): 7 vec4s a box. shortcut: every box is tested per pixel; cull to boxes near the bones if big scenes lag.
+ */
+let boxes = new StorageBufferAttribute(new Float32Array(28), 4);
+const boxElements = storage(boxes, 'vec4').toReadOnly().onObjectUpdate(() => boxes);
+const boxCount = uniform(0, 'int'), eyeNode = uniform(new Vector3()), forwardNode = uniform(new Vector3()), orthoNode = uniform(0), rootNode = uniform(new Matrix4());
+// lineBone: slots of the line's bone and its parent, -1 for none, so they never meet a box's 0. Interpolation leaves them a hair off whole
+// numbers, which fails an exact match on some pixels and dashes the line: rounded back.
+const linePoint = varying(positionGeometry), lineWhole = varying(attribute('whole', 'float')), lineBone = varying(attribute('bone', 'vec2')).round();
+/** Distances along origin→point where box `index` starts and ends; a start past the end misses it. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const boxSpan = (index: any, origin: any, point: any, far: any) => {
+    const base = index.mul(7), column = (offset: number) => boxElements.element(base.add(offset));
+    const matrix = mat4(column(0), column(1), column(2), column(3)), from = matrix.mul(vec4(origin, 1)).xyz;
+    // A way along a face's plane: a tiny step instead of zero keeps that slab all or nothing, as on the CPU.
+    const way = matrix.mul(vec4(point, 1)).xyz.sub(from), step = select(way.abs().lessThan(vec3(1e-9)), vec3(1e-9), way);
+    const a = column(4).xyz.sub(from).div(step), b = column(5).xyz.sub(from).div(step), near = min(a, b), farther = max(a, b);
+    return vec2(max(max(near.x, near.y), max(near.z, 0)), min(min(farther.x, farther.y), min(farther.z, 1))).mul(far);
+};
+const lineShown = Fn(() => {
+    const point = rootNode.mul(vec4(linePoint, 1)).xyz;
+    const origin = select(orthoNode.greaterThan(.5), point.add(forwardNode.mul(forwardNode.dot(eyeNode).sub(forwardNode.dot(point)))), eyeNode);
+    const far = point.sub(origin).length(), covered = bool(false).toVar();
+    Loop({ start: int(0), end: boxCount, type: 'int', name: 'slot' }, ({ slot }: { slot: unknown }) => {
+        const span = boxSpan(slot, origin, point, far), bones = boxElements.element((slot as ReturnType<typeof int>).mul(7).add(6));
+        // letsThrough: the box's bones are the line's bone or its parent, or the parent of one of them is the line's bone.
+        const through = bones.x.equal(lineBone.x).or(bones.y.equal(lineBone.x)).or(bones.x.equal(lineBone.y)).or(bones.y.equal(lineBone.y))
+            .or(bones.z.equal(lineBone.x)).or(bones.w.equal(lineBone.x));
+        If(span.x.lessThanEqual(span.y).and(span.y.lessThan(far.sub(1e-3))).and(through.not()), () => { covered.assign(true); Break(); });
+    });
+    return lineWhole.greaterThan(.5).or(covered.not());
+})();
+
+/** The shown displays' boxes for the line shader; none outside the occlusion mode. */
+function uploadBoxes(root: Group): void {
+    const values: number[] = [], parents = boneParents(root), slots = boneSlots(root), slot = (id?: string | null) => (id && slots.get(id)) || 0;
+    if (overlayMode === 'occlusion') for (const batch of objectBatches(root)) for (let id = 0; id < getInstanceCount(batch); id++) {
+        if (!isInstanceRendered(batch, id) || !getInstanceLocalBox(batch, id, box) || !getInstanceWorldMatrix(batch, id, inverse).determinant()) continue;
+        const [first, second] = boundBones(root, objectUuidAt(root, batch, id));
+        values.push(...inverse.invert().elements, box.min.x, box.min.y, box.min.z, 0, box.max.x, box.max.y, box.max.z, 0,
+            slot(first), slot(second), slot(parents.get(first!)), slot(parents.get(second!)));
+    }
+    if (values.length > boxes.array.length) boxes = new StorageBufferAttribute(new Float32Array(values.length * 2), 4);
+    (boxes.array as Float32Array).set(values);
+    boxes.needsUpdate = true;
+    boxCount.value = values.length / 28;
+}
+
 function rebuildLines(): void {
-    const { root, lines } = view!;
+    const { root, lines, getCamera } = view!;
     const armatures = rigOf(root);
-    lines.visible = boneMode && armatures.some(armature => armature.bones.length || armature.nulls.length);
+    lines.visible = boneMode && overlayMode !== 'off' && armatures.some(armature => armature.bones.length || armature.nulls.length);
     if (!lines.visible) return;
+    // The controls move the camera between frames; its world matrix is otherwise refreshed only by the render after this.
+    const camera = getCamera();
+    camera.updateMatrixWorld();
+    camera.getWorldPosition(eyeNode.value); camera.getWorldDirection(forwardNode.value);
+    orthoNode.value = (camera as OrthographicCamera).isOrthographicCamera ? 1 : 0;
+    rootNode.value.copy(root.matrixWorld);
+    // Moving, hiding, showing or binding a display changes what covers the bones.
+    const covers = overlayMode === 'occlusion' ? JSON.stringify([root.matrixWorld.elements, armatures,
+        objectBatches(root).map(batch => [batch.id, batch.count, getBatchMatrixVersion(batch), getInstanceValueVersion(batch, entityVisibleAttributeName)])]) : '';
+    if (covers !== view!.covers) { view!.covers = covers; uploadBoxes(root); }
     const signature = JSON.stringify([armatures, selection, [...(root.userData.rigPose as Map<string, number[]> | undefined) ?? []]]);
     if (signature === view!.signature) return;
     view!.signature = signature;
-    const worlds = posedWorlds(root), chosen = new Set(selection), positions: number[] = [], colors: number[] = [];
-    const segment = (a: Vector3, b: Vector3, color: number) => {
+    const worlds = posedWorlds(root), chosen = new Set(selection), slots = boneSlots(root), positions: number[] = [], colors: number[] = [], wholes: number[] = [], owners: number[] = [];
+    // Selected ones draw whole over the displays: the line shader skips its occlusion for them. Nulls have no part of their own.
+    const segment = (a: Vector3, b: Vector3, color: number, whole: boolean, bone?: RigBone) => {
         positions.push(a.x, a.y, a.z, b.x, b.y, b.z);
-        for (let index = 0; index < 2; index++) colors.push((color >> 16 & 255) / 255, (color >> 8 & 255) / 255, (color & 255) / 255);
+        for (let index = 0; index < 2; index++) {
+            colors.push((color >> 16 & 255) / 255, (color >> 8 & 255) / 255, (color & 255) / 255); wholes.push(+whole);
+            owners.push(bone ? slots.get(bone.id)! : -1, (bone?.parent && slots.get(bone.parent)) || -1);
+        }
     };
     for (const armature of armatures) {
         for (const bone of armature.bones) {
-            const world = worlds.get(bone.id)!, color = chosen.has(bone.id) ? 0xffffff : rigBoneColors[bone.color % rigBoneColors.length];
-            const origin = new Vector3().applyMatrix4(world);
-            tip.set(0, bone.length, 0).applyMatrix4(world);
-            const ring = boneRing(bone, world);
-            ring.forEach((point, index) => { segment(origin, point, color); segment(point, tip, color); segment(point, ring[(index + 1) % 4], color); });
+            if (isRigNodeHidden(armature, bone)) continue;
+            const world = worlds.get(bone.id)!, whole = chosen.has(bone.id), color = whole ? 0xffffff : rigBoneColors[bone.color % rigBoneColors.length];
+            const origin = new Vector3().applyMatrix4(world), tip = new Vector3(0, bone.length, 0).applyMatrix4(world), ring = boneRing(bone, world);
+            ring.forEach((point, index) => { segment(origin, point, color, whole, bone); segment(point, tip, color, whole, bone); segment(point, ring[(index + 1) % 4], color, whole, bone); });
         }
         for (const point of armature.nulls) {
-            const center = new Vector3().applyMatrix4(worlds.get(point.id)!), color = chosen.has(point.id) ? 0xffffff : 0xb0b0b0, size = .08;
-            for (const axis of [new Vector3(size, 0, 0), new Vector3(0, size, 0), new Vector3(0, 0, size)]) segment(center.clone().sub(axis), center.clone().add(axis), color);
+            if (isRigNodeHidden(armature, point)) continue;
+            const center = new Vector3().applyMatrix4(worlds.get(point.id)!), whole = chosen.has(point.id), color = whole ? 0xffffff : 0xb0b0b0, size = .08;
+            for (const axis of [new Vector3(size, 0, 0), new Vector3(0, size, 0), new Vector3(0, 0, size)]) segment(center.clone().sub(axis), center.clone().add(axis), color, whole);
             const target = point.ikTarget && worlds.get(point.ikTarget);
-            if (target) segment(center, new Vector3().applyMatrix4(target), 0x707070);
+            if (target) segment(center, new Vector3().applyMatrix4(target), 0x707070, whole);
         }
     }
+    // Nothing to draw (all eye-hidden): an empty draw is skipped.
+    lines.count = positions.length ? 1 : 0;
     const geometry = lines.draw.geometry;
-    const position = geometry.getAttribute('position') as Float32BufferAttribute | undefined;
-    if (position?.array.length === positions.length) {
-        (position.array as Float32Array).set(positions); position.needsUpdate = true;
-        const color = geometry.getAttribute('color') as Float32BufferAttribute;
-        (color.array as Float32Array).set(colors); color.needsUpdate = true;
-    } else {
-        geometry.setAttribute('position', new Float32BufferAttribute(positions, 3));
-        geometry.setAttribute('color', new Float32BufferAttribute(colors, 3));
+    for (const [name, values, size] of [['position', positions, 3], ['color', colors, 3], ['whole', wholes, 1], ['bone', owners, 2]] as const) {
+        const attribute = geometry.getAttribute(name) as Float32BufferAttribute | undefined;
+        if (attribute?.array.length === values.length) { (attribute.array as Float32Array).set(values); attribute.needsUpdate = true; }
+        else geometry.setAttribute(name, new Float32BufferAttribute(values, size));
     }
 }
 
@@ -227,41 +355,49 @@ const inTriangle = (p: Point, a: Point, b: Point, c: Point) => {
     return !(signs.some(value => value < 0) && signs.some(value => value > 0));
 };
 
-/** The bone or null drawn nearest the pointer, within a few pixels; with bones only, anywhere on a bone's drawn body too. */
+/** The bone or null drawn nearest the pointer, within a few pixels or anywhere on a bone's drawn body. */
 function pick(event: PointerEvent): string | undefined {
     const screen = projector(), worlds = posedWorlds(view!.root), pointer = { x: event.clientX, y: event.clientY };
     let best: string | undefined, distance = Infinity;
-    const consider = (id: string, a?: Point, b = a, body = false) => {
+    // A part a display covers is not picked. shortcut: the pointer's place along the drawn axis stands in for the 3D one, a little off in perspective.
+    const consider = (armature: RigArmature, node: RigBone | RigNull, from: Vector3, to = from, body = false) => {
+        const a = screen(from), b = screen(to);
         if (!a || !b) return;
         const dx = b.x - a.x, dy = b.y - a.y, length = dx * dx + dy * dy;
         const amount = length ? Math.min(1, Math.max(0, ((pointer.x - a.x) * dx + (pointer.y - a.y) * dy) / length)) : 0;
         const value = Math.hypot(pointer.x - a.x - dx * amount, pointer.y - a.y - dy * amount);
         // Overlapping bodies go to the bone whose axis is nearest.
-        if (value < distance && (value < 8 || body)) { distance = value; best = id; }
+        if (value < distance && (value < 8 || body) && isShownAt(armature, node, from.clone().lerp(to, amount))) { distance = value; best = node.id; }
     };
     for (const armature of rigOf(view!.root)) {
         for (const bone of armature.bones) {
-            const world = worlds.get(bone.id)!, origin = screen(new Vector3().applyMatrix4(world)), end = screen(new Vector3(0, bone.length, 0).applyMatrix4(world));
-            const ring = pickFilter === 'bones' ? boneRing(bone, world).map(screen) : [];
+            const world = worlds.get(bone.id)!, from = new Vector3().applyMatrix4(world), to = new Vector3(0, bone.length, 0).applyMatrix4(world);
+            const origin = screen(from), end = screen(to), ring = boneRing(bone, world).map(screen);
             // The octahedron's faces: each ring edge to the origin and to the tip.
             const body = !!origin && !!end && ring.length > 0 && ring.every(Boolean)
                 && ring.some((point, index) => [origin, end].some(apex => inTriangle(pointer, apex, point!, ring[(index + 1) % 4]!)));
-            consider(bone.id, origin, end, body);
+            consider(armature, bone, from, to, body);
         }
-        for (const point of armature.nulls) consider(point.id, screen(new Vector3().applyMatrix4(worlds.get(point.id)!)));
+        for (const point of armature.nulls) consider(armature, point, new Vector3().applyMatrix4(worlds.get(point.id)!));
     }
     return best;
 }
 
-/** Box select in bone mode: bones (by their middle) and nulls inside win over displays, as a click on a bone does; none leaves the displays. */
+/** Box select in bone mode: bones (by their middle) and nulls inside and shown there win over displays, as a click on a bone does; none leaves the displays. */
 function boxSelect(a: Point, b: Point): void {
     const screen = projector(), worlds = posedWorlds(view!.root), ids: string[] = [];
     const inside = (point?: Point) => !!point && point.x >= Math.min(a.x, b.x) && point.x <= Math.max(a.x, b.x) && point.y >= Math.min(a.y, b.y) && point.y <= Math.max(a.y, b.y);
     for (const armature of rigOf(view!.root)) {
-        for (const bone of armature.bones) if (inside(screen(new Vector3(0, bone.length / 2, 0).applyMatrix4(worlds.get(bone.id)!)))) ids.push(bone.id);
-        for (const point of armature.nulls) if (inside(screen(new Vector3().applyMatrix4(worlds.get(point.id)!)))) ids.push(point.id);
+        for (const bone of armature.bones) {
+            const middle = new Vector3(0, bone.length / 2, 0).applyMatrix4(worlds.get(bone.id)!);
+            if (inside(screen(middle)) && isShownAt(armature, bone, middle)) ids.push(bone.id);
+        }
+        for (const point of armature.nulls) {
+            const center = new Vector3().applyMatrix4(worlds.get(point.id)!);
+            if (inside(screen(center)) && isShownAt(armature, point, center)) ids.push(point.id);
+        }
     }
-    if (ids.length) selectRigNodes(ids);
+    if (ids.length) selectRigNodes(ids, { center: true });
 }
 
 /** Steps counted from the drag's start, or from zero (the grid) with align, as the editor's gizmo snaps. */
@@ -276,24 +412,30 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
     const proxy = new Object3D();
     scene.add(proxy);
     // One non-instanced draw of the whole skeleton, like the hover line overlay.
-    const lines = new OverlayBatch('lines', new BufferGeometry(), new LineBasicNodeMaterial({ vertexColors: true, depthTest: false, depthWrite: false, transparent: true }));
+    const material = new LineBasicNodeMaterial({ vertexColors: true, depthTest: false, depthWrite: false, transparent: true });
+    material.maskNode = lineShown;
+    const lines = new OverlayBatch('lines', new BufferGeometry(), material);
     lines.count = 1; lines.renderOrder = 998; lines.matrixAutoUpdate = false;
     scene.add(lines);
-    view = { root, renderer, getCamera, controls, editor, proxy, lines, signature: '' };
+    view = { root, renderer, getCamera, controls, editor, proxy, lines, signature: '', covers: '' };
 
     let drag: { edit?: RigEdit; animation?: AnimationSnapshot; moved: boolean; position: Vector3; quaternion: Quaternion; scale: Vector3;
-        sizes: Map<string, { length: number; width: number }>; values: ReturnType<typeof readGizmoDragValues> } | undefined;
+        sizes: Map<string, { length: number; width: number }>; values: ReturnType<typeof readGizmoDragValues>;
+        start: Matrix4; rests: (readonly [RigArmature, string, Matrix4])[] } | undefined;
     controls.addEventListener('dragging-changed', event => { getControls().enabled = !(event as unknown as { value: boolean }).value; });
     controls.addEventListener('mouseDown', () => {
         if (!anchorId()) return;
         window.dispatchEvent(new Event('pde:transform-start'));
         const sizes = new Map(selection.flatMap(id => { const bone = findRigNode(root, id)?.bone; return bone ? [[id, { length: bone.length, width: bone.width }] as const] : []; }));
+        // Moves are measured from where the gizmo starts (the primary or the selection's middle), each top node from its own rest.
+        const rests = [...selectedTops()].flatMap(([owner, ids]) => { const worlds = rigRestWorlds(owner); return ids.map(id => [owner, id, worlds.get(id)!.clone()] as const); });
+        proxy.updateMatrixWorld(true);
         drag = { edit: animating() ? undefined : beginRigEdit(root), animation: animating() ? captureAnimationSnapshot(root) : undefined, moved: false,
-            position: proxy.position.clone(), quaternion: proxy.quaternion.clone(), scale: proxy.scale.clone(), sizes, values: readGizmoDragValues() };
+            position: proxy.position.clone(), quaternion: proxy.quaternion.clone(), scale: proxy.scale.clone(), sizes, values: readGizmoDragValues(),
+            start: root.matrixWorld.clone().invert().multiply(proxy.matrixWorld), rests };
     });
     controls.addEventListener('objectChange', () => {
-        const anchor = anchorId();
-        if (!drag || !anchor) return;
+        if (!drag || !anchorId()) return;
         const { values } = drag, fine = isShortcutPressed('fineAdjust'), scaleStep = fine ? values.fineScale : values.scale;
         if (controls.mode === 'translate') {
             const step = fine ? values.finePosition : values.position, local = controls.space === 'local', axis = controls.axis ?? '';
@@ -318,11 +460,10 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
         }
         if (controls.mode === 'scale') for (const key of ['x', 'y', 'z'] as const) proxy.scale[key] = snap(proxy.scale[key], drag.scale[key], scaleStep, values.align);
         proxy.updateMatrixWorld(true);
-        const world = root.matrixWorld.clone().invert().multiply(proxy.matrixWorld);
+        const delta = root.matrixWorld.clone().invert().multiply(proxy.matrixWorld).multiply(drag.start.clone().invert());
         if (drag.edit) {
-            // One move for every selected subtree, taken from the anchor; bound displays ride along.
-            const armature = findRigNode(root, anchor)!.armature, delta = world.clone().multiply(rigRestWorlds(armature).get(anchor)!.clone().invert());
-            for (const [owner, ids] of selectedTops()) for (const id of ids) setRigRestWorld(owner, id, delta.clone().multiply(rigRestWorlds(owner).get(id)!));
+            // One move for every selected subtree; bound displays ride along.
+            for (const [owner, id, rest] of drag.rests) setRigRestWorld(owner, id, delta.clone().multiply(rest));
             drag.edit.follow();
             rigDragged();
             return;
@@ -331,7 +472,6 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
         // display drag, only the channels that changed get keys.
         restoreAnimationSnapshot(root, drag.animation);
         const posed: Map<string, number[]> = root.userData.rigPose ??= new Map(), worlds = posedWorlds(root), tops = [...selectedTops()];
-        const delta = world.clone().multiply(worlds.get(anchor)!.clone().invert());
         for (const [armature, ids] of tops) for (const id of ids) {
             for (const node of [{ id }, ...rigDescendants(armature, id)]) posed.set(node.id, delta.clone().multiply(worlds.get(node.id)!).toArray());
         }
@@ -421,7 +561,7 @@ export function updateRigView(): void {
     view.root.updateWorldMatrix(true, false);
     view.lines.matrix.copy(view.root.matrixWorld);
     view.lines.matrixWorldNeedsUpdate = true;
-    if (selection.some(id => !findRigNode(view!.root, id))) selectRigNodes(selection.filter(id => findRigNode(view!.root, id)), { keepDisplays: true });
+    if (selection.some(id => !findRigNode(view!.root, id))) selectRigNodes(selection.filter(id => findRigNode(view!.root, id)), { keepDisplays: true, center: anchorCenter });
     // The editor's gizmo carries the rotation step (settings, fine adjust); translation and scale steps are applied on each move.
     if (view.controls.rotationSnap !== view.editor.rotationSnap) view.controls.setRotationSnap(view.editor.rotationSnap);
     rebuildLines();

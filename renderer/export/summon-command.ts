@@ -1,6 +1,6 @@
-import { Matrix4, type Group } from 'three/webgpu';
+import { Box3, Matrix4, type Group } from 'three/webgpu';
 import type { GroupData } from '../controls/grouping/group';
-import { getDisplayType, getInstanceMatrix, objectModelTransform, type ObjectRef } from '../scene-store/object-access';
+import { getDisplayType, getInstanceLocalBox, getInstanceMatrix, objectModelTransform, type ObjectRef } from '../scene-store/object-access';
 import { getPlayerHeadRenderMatrix } from '../load-project/display/player-head-atlas';
 import type { TextDisplayOptions } from '../load-project/display/text-display';
 import { getBedItemDisplayModelMatrix, getSkullBlockModelMatrix } from '../load-project/scene/scene-parser';
@@ -211,7 +211,7 @@ function textNbt(name: string, options: TextDisplayOptions): Compound {
 type NbtChunks = Generator<string | undefined>;
 
 /** shown: instance matrices to export instead of the scene's (the joint preview's filled joint pieces). */
-function* createSummonCommands(project: Group, limit: number, separate = false, collect?: (entity: Compound) => void, expandRoot = false,
+function* createSummonCommands(project: Group, limit: number, separate = false, collect?: (entity: Compound, box?: Box3) => void, expandRoot = false,
   shown?: ReadonlyMap<string, Matrix4>): NbtChunks {
   const summonPrefix = separate ? '' : getSummonPrefix(project);
   const data = project.userData;
@@ -232,7 +232,8 @@ function* createSummonCommands(project: Group, limit: number, separate = false, 
   const identity = new Matrix4();
   let separateCount = 0;
 
-  const exportObject = (uuid: string, inheritedNbt: Compound): Compound[] => {
+  /** boxes: one per returned entity, its model's box in the space its transformation applies to (undefined when unknown). */
+  const exportObject = (uuid: string, inheritedNbt: Compound, boxes?: (Box3 | undefined)[]): Compound[] => {
     if (seenObjects.has(uuid)) return [];
     seenObjects.add(uuid);
     const ref = refs?.get(uuid);
@@ -292,10 +293,20 @@ function* createSummonCommands(project: Group, limit: number, separate = false, 
     editorModel.copy(instanceModel);
     if (mesh.userData.pbdeModelMatrix) editorModel.multiply(transform.fromArray(mesh.userData.pbdeModelMatrix));
     matrix.multiply(instanceModel.invert());
-    if (type === 'item_display' && itemId === 'player_head') matrix.multiply(getPlayerHeadRenderMatrix(display).invert());
+    // model: the game's model frame in the editor's, so its inverse carries the editor geometry's box to the game model.
+    const model = boxes && instanceModel.clone();
+    if (type === 'item_display' && itemId === 'player_head') {
+      const head = getPlayerHeadRenderMatrix(display).invert();
+      matrix.multiply(head);
+      model?.multiply(head);
+    }
     // Minecraft adds a Y half-turn to item displays. Player heads already use that frame in the editor.
     if (type === 'item_display') {
-      try { matrix.multiply(itemExportCorrection(itemId, name, display, editorModel)); }
+      try {
+        const correction = itemExportCorrection(itemId, name, display, editorModel);
+        matrix.multiply(correction);
+        model?.multiply(correction);
+      }
       catch (error) { throw new Error(`${target}: ${error instanceof Error ? error.message : String(error)}`); }
     }
     matrix.premultiply(mesh.matrixWorld).premultiply(projectInverse);
@@ -303,6 +314,11 @@ function* createSummonCommands(project: Group, limit: number, separate = false, 
     const bedPart = isCompound(customNbt.block_state) && isCompound(customNbt.block_state.properties) ? customNbt.block_state.properties.part : undefined;
     if (type === 'block_display' && coloredBlockPattern.exec(itemId)?.[2] === 'bed' && (bedPart === 'head' || bedPart === 'foot')) {
       parts = parts.filter(part => part.properties.part === bedPart);
+    }
+    const geometryBox = model && getInstanceLocalBox(mesh, ref.instanceId);
+    if (model) for (const part of parts) {
+      const frame = model.clone().multiply(part.matrix);
+      boxes!.push(geometryBox && !geometryBox.isEmpty() && frame.determinant() ? geometryBox.clone().applyMatrix4(frame.invert()) : undefined);
     }
     return parts.map(part => {
       const result: Compound = { ...entity };
@@ -348,7 +364,10 @@ function* createSummonCommands(project: Group, limit: number, separate = false, 
     yield undefined;
   };
   // Collecting needs no checkpoints, so objects skip the generators.
-  const collectObject = (uuid: string, inheritedNbt: Compound = {}) => { for (const entity of exportObject(uuid, inheritedNbt)) collect!(entity); };
+  const collectObject = (uuid: string, inheritedNbt: Compound = {}) => {
+    const boxes: (Box3 | undefined)[] = [];
+    exportObject(uuid, inheritedNbt, boxes).forEach((entity, index) => collect!(entity, boxes[index]));
+  };
   const exportGroup = function* (id: string, available: number, inheritedNbt: Compound = {}): NbtChunks {
     if (visitingGroups.has(id)) throw new Error(`그룹 ${id}: 순환 그룹 구조입니다.`);
     if (seenGroups.has(id)) return;
@@ -392,10 +411,10 @@ export function generateSummonCommand(project: Group): string {
   throw new Error('소환 명령을 생성할 수 없습니다.');
 }
 
-/** Every passenger's NBT in summon order, for exporters that compare poses. */
-export function summonPassengerEntities(project: Group): Compound[] {
+/** Every passenger's NBT in summon order, for exporters that compare poses; `boxes` gets each one's model box where its transformation applies. */
+export function summonPassengerEntities(project: Group, boxes?: (Box3 | undefined)[]): Compound[] {
   const entities: Compound[] = [];
-  for (const _ of createSummonCommands(project, Infinity, false, entity => entities.push(entity))) { /* drained for its side effect */ }
+  for (const _ of createSummonCommands(project, Infinity, false, (entity, box) => { entities.push(entity); boxes?.push(box); })) { /* drained for its side effect */ }
   return entities;
 }
 

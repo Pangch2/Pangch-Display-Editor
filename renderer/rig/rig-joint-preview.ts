@@ -37,7 +37,8 @@ export const rigJointLockEvents = ['pde:rig-joint-preview-changed', 'pde:bone-mo
 
 function previews(root: Group): Map<string, Slot> {
     const wanted = new Map<string, Slot>(), rig = root.userData.rig as RigData | undefined;
-    if (!enabled || animationSession(root).enabled || !rig) return wanted;
+    // Outside bone mode displays move freely: the pieces stay as modeled rather than refit to each move.
+    if (!enabled || !isBoneMode() || animationSession(root).enabled || !rig) return wanted;
     const fromRoot = root.matrixWorld.clone().invert();
     // A display as modeled: its root-space matrix and model box (for joint pieces and the arms they meet), and its row.
     const shapes = new Map<string, (RigJointDisplay & { mesh: ObjectBatch; instanceId: number; toRoot: Matrix4; instance: Matrix4 }) | undefined>();
@@ -67,7 +68,7 @@ function previews(root: Group): Map<string, Slot> {
     return wanted;
 }
 
-/** What the preview shows: each reshaped joint piece's instance matrix (in its batch); empty while the preview is off. */
+/** What the preview shows: each reshaped joint piece's instance matrix (in its batch); empty while the preview is off or outside bone mode. */
 export function rigJointPreviewMatrices(root: Group): Map<string, Matrix4> {
     root.updateWorldMatrix(true, true);
     return new Map([...previews(root)].map(([id, slot]) => [id, slot.matrix]));

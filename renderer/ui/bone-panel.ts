@@ -5,18 +5,23 @@ import { animationSession } from '../animation/animation-state';
 import { matchesPointerShortcut, matchesShortcut } from '../controls/input/shortcuts';
 import { evaluateMathExpression } from '../math-expression';
 import { handleExpandCollapseShortcut } from './common/expand-collapse';
-import { addRigArmature, addRigBone, addRigNull, autoRigWeights, bindRigObjects, findRigNode, removeRigNode, reparentRigNode, rigBoneColors, rigData, rigDescendants,
+import { record } from '../controls/undo-redo/undo-redo';
+import { addRigArmature, addRigBone, addRigNull, autoRigWeights, bindRigObjects, findRigNode, reparentRigNode, rigBoneColors, rigData, rigDescendants,
     setRigWeight, unbindRigObjects, type RigArmature, type RigBone, type RigNull, type Vec3 } from '../rig/rig-data';
 import { beginRigEdit, editRig, type RigEdit } from '../rig/rig-edit';
 import { rigJointPreviewEnabled, setRigJointPreview } from '../rig/rig-joint-preview';
-import { isBoneMode, rigPickFilter, selectRigNode, selectedRigNode, selectedRigNodes, setBoneMode, setRigPickFilter, type RigPickFilter } from '../rig/rig-view';
+import { isBoneMode, rigEditAction, rigOverlayMode, rigPickFilter, selectRigNode, selectRigNodes, selectedRigNode, selectedRigNodes, selectedRigTops, setBoneMode,
+    setRigOverlayMode, setRigPickFilter, type RigOverlayMode, type RigPickFilter } from '../rig/rig-view';
 
-// lucide glyphs: person-standing (armature), bone, locate (null), chevron-down/right (as the scene panel's toggles).
+// lucide glyphs: person-standing (armature), bone, locate (null), chevron-down/right (as the scene panel's toggles), eye/eye-off.
 const icons = { armature: String.fromCodePoint(0xE21E), bone: String.fromCodePoint(0xE358), null: String.fromCodePoint(0xE1DA),
-    expanded: String.fromCodePoint(0xE06D), collapsed: String.fromCodePoint(0xE06F) };
+    expanded: String.fromCodePoint(0xE06D), collapsed: String.fromCodePoint(0xE06F), shown: String.fromCodePoint(0xE0BA), hidden: String.fromCodePoint(0xE0BB) };
 /** Tree rows (armatures and bones) whose children are hidden. */
 const collapsed = new Set<string>();
-let dragged: string | undefined;
+/** Nodes a row drag carries: the selection's top nodes when the row is selected, as the scene panel drags. */
+let dragged: string[] = [];
+/** Row ids as shown (collapsed children left out), for Ctrl+Shift+click. */
+let order: string[] = [];
 const button = document.getElementById('bone-button') as HTMLButtonElement;
 const panel = document.getElementById('bone-panel')!;
 const header = document.getElementById('bone-panel-header')!;
@@ -29,6 +34,8 @@ panel.insertAdjacentHTML('beforeend', `<div class="bone-panel-body">
     </div>
     <label class="bone-pick">선택 대상 <select class="pde-input" data-rig-pick title="3D 화면에서 클릭·영역 선택으로 고를 수 있는 대상">
         <option value="all">기본 (디스플레이·본)</option><option value="displays">디스플레이만</option><option value="bones">본만</option></select></label>
+    <label class="bone-pick">본 표시 <select class="pde-input" data-rig-overlay title="3D 화면에 본을 그리는 방식. 가림 처리: 깊이 테스트처럼 앞에 있는 디스플레이에 가려진 부분만 잘라 내고, 본을 감싸고 있는 디스플레이와 그 본·부모 본·자식 본에 바인딩된 디스플레이는 투과합니다. 선택된 본은 항상 보이고, 가려진 부분은 3D 화면에서 선택되지 않습니다.">
+        <option value="all">기본 (항상 위에)</option><option value="occlusion">가림 처리</option><option value="off">끄기</option></select></label>
     <label class="bone-pick" title="편집 모드에서 본을 굽힌 대로 관절 조각이 틈을 메운 모습을 보여 줍니다. 켜 두면 소환 명령어 내보내기에도 이 모양이 쓰이고, 프로젝트 저장에는 모델링한 모양이 그대로 남습니다.">관절 미리보기 (편집 모드) <input type="checkbox" data-rig-joint-preview></label>
     <div class="bone-tree" role="tree" aria-label="본 계층"></div>
     <fieldset class="bone-properties"></fieldset>
@@ -48,6 +55,9 @@ const weightsBox = panel.querySelector<HTMLElement>('.bone-weights')!;
 const pickSelect = panel.querySelector<HTMLSelectElement>('[data-rig-pick]')!;
 pickSelect.value = rigPickFilter();
 pickSelect.onchange = () => setRigPickFilter(pickSelect.value as RigPickFilter);
+const overlaySelect = panel.querySelector<HTMLSelectElement>('[data-rig-overlay]')!;
+overlaySelect.value = rigOverlayMode();
+overlaySelect.onchange = () => setRigOverlayMode(overlaySelect.value as RigOverlayMode);
 const jointPreview = panel.querySelector<HTMLInputElement>('[data-rig-joint-preview]')!;
 jointPreview.checked = rigJointPreviewEnabled();
 jointPreview.onchange = () => setRigJointPreview(jointPreview.checked);
@@ -84,10 +94,7 @@ panel.querySelectorAll<HTMLButtonElement>('[data-rig-add]').forEach(control => c
     const parent = found?.bone?.id ?? found?.null?.parent ?? null;
     selectRigNode((kind === 'bone' ? addRigBone(root, armature.id, parent) : addRigNull(root, armature.id, parent)).id);
 }));
-panel.querySelector<HTMLButtonElement>('[data-rig-remove]')!.onclick = () => edit(() => {
-    removeRigNode(root, selectedRigNode()!);
-    selectRigNode(null);
-});
+panel.querySelector<HTMLButtonElement>('[data-rig-remove]')!.onclick = () => rigEditAction('deleteSelection');
 panel.querySelector<HTMLButtonElement>('[data-rig-bind]')!.onclick = () => edit(() => {
     bindRigObjects(root, activeArmature()!.id, selectedDisplays());
 });
@@ -104,10 +111,36 @@ function canDrop(source: string | undefined, target: string): boolean {
     if (!source || !from || !(from.bone || from.null) || !to || to.armature !== from.armature || to.null || source === target) return false;
     return !rigDescendants(from.armature, source).some(child => child.id === target);
 }
+const canDropAll = (target: string) => dragged.length > 0 && dragged.every(source => canDrop(source, target));
+
+const rigEntry = (id: string) => { const found = findRigNode(root, id); return found && (found.bone ?? found.null ?? found.armature); };
+
+/** The eye: hides a node and what is under it in the viewport; one undo step, as a scene item's eye. */
+function toggleHidden(id: string): void {
+    const apply = (hidden: boolean) => {
+        const node = rigEntry(id);
+        if (!node) return;
+        if (hidden) node.hidden = true; else delete node.hidden;
+        renderTree();
+    };
+    const next = !rigEntry(id)?.hidden;
+    apply(next);
+    record({ undo: () => apply(!next), redo: () => apply(next) });
+}
+
+/** As the scene panel: Shift or Ctrl toggles a row, Ctrl+Shift adds the rows from the primary to it, and the primary stays first. */
+function clickRow(event: MouseEvent, id: string): void {
+    const additive = matchesPointerShortcut(event, 'multiSelect'), box = matchesPointerShortcut(event, 'boxSelect');
+    const from = order.indexOf(selectedRigNode() ?? ''), to = order.indexOf(id);
+    if (additive && box && from >= 0 && to >= 0 && from !== to) {
+        selectRigNodes([order[from], ...selectedRigNodes(), ...order.slice(Math.min(from, to), Math.max(from, to) + 1)]);
+    } else selectRigNode(id, additive || box);
+}
 
 function row(label: string, icon: string, id: string, depth: number, hasChildren: boolean): HTMLElement {
     const element = document.createElement('div'), name = document.createElement('button');
     element.className = 'bone-tree-row';
+    element.dataset.rigId = id;
     element.setAttribute('role', 'treeitem');
     element.setAttribute('aria-level', String(depth + 1));
     element.setAttribute('aria-selected', String(selectedRigNodes().includes(id)));
@@ -126,16 +159,24 @@ function row(label: string, icon: string, id: string, depth: number, hasChildren
     const symbol = document.createElement('span');
     symbol.className = 'lucide-icon'; symbol.setAttribute('aria-hidden', 'true'); symbol.textContent = icon;
     name.append(symbol, document.createTextNode(label));
-    name.onclick = event => selectRigNode(id, matchesPointerShortcut(event, 'multiSelect'));
+    name.onclick = event => clickRow(event, id);
     name.ondblclick = () => { selectRigNode(id); beginRename(); };
-    element.append(toggle, name);
-    // Dragging a bone or null onto a bone makes it that bone's child, onto its armature a top bone; it stays where it is.
+    const hidden = !!rigEntry(id)?.hidden, eye = document.createElement('button');
+    eye.type = 'button';
+    eye.className = 'animation-visibility lucide-icon';
+    eye.textContent = hidden ? icons.hidden : icons.shown;
+    eye.title = `${label}: ${hidden ? '보이기' : '숨기기'}`;
+    eye.setAttribute('aria-label', eye.title);
+    eye.setAttribute('aria-pressed', String(!hidden));
+    eye.onclick = () => toggleHidden(id);
+    element.append(toggle, name, eye);
+    // Dragging bones or nulls onto a bone makes them that bone's children, onto their armature top bones; they stay where they are.
     const node = findRigNode(root, id);
     element.draggable = !!(node?.bone || node?.null) && !animating();
-    element.ondragstart = event => { dragged = id; event.dataTransfer?.setData('text/plain', id); };
-    element.ondragend = () => { dragged = undefined; tree.querySelector('.bone-tree-drop')?.classList.remove('bone-tree-drop'); };
+    element.ondragstart = event => { dragged = selectedRigNodes().includes(id) ? selectedRigTops() : [id]; event.dataTransfer?.setData('text/plain', id); };
+    element.ondragend = () => { dragged = []; tree.querySelector('.bone-tree-drop')?.classList.remove('bone-tree-drop'); };
     element.ondragover = event => {
-        if (!canDrop(dragged, id)) return;
+        if (!canDropAll(id)) return;
         event.preventDefault();
         event.stopPropagation();
         element.classList.add('bone-tree-drop');
@@ -144,11 +185,11 @@ function row(label: string, icon: string, id: string, depth: number, hasChildren
     element.ondrop = event => {
         event.preventDefault();
         event.stopPropagation();
-        const source = dragged;
+        const sources = dragged;
         element.classList.remove('bone-tree-drop');
-        if (!source || !canDrop(source, id)) return;
+        if (!canDropAll(id)) return;
         const target = findRigNode(root, id)!;
-        edit(() => reparentRigNode(target.armature, source, target.bone ? id : null));
+        edit(() => { for (const source of sources) reparentRigNode(target.armature, source, target.bone ? id : null); });
     };
     return element;
 }
@@ -168,12 +209,13 @@ function renderTree(): void {
         if (!collapsed.has(armature.id)) visit(null, 1);
     }
     tree.replaceChildren(...rows);
+    order = rows.map(element => element.dataset.rigId!);
     if (!rows.length) tree.textContent = '아마추어가 없습니다.';
 }
 
-/** F2 or a double click: the selected node's name field. */
+/** F2 or a double click: the selected node's name field (a single pick has one). */
 function beginRename(): void {
-    const input = properties.querySelector<HTMLInputElement>('input');
+    const input = properties.querySelector<HTMLInputElement>('[data-rig-name] input');
     input?.focus();
     input?.select();
 }
@@ -182,12 +224,14 @@ function beginRename(): void {
  * A text field like the object properties: numbers take expressions and step by 1 with the arrow keys. One undo step per focus,
  * however many changes it gets; bound displays follow each change live.
  */
-function field(label: string, value: string | number, apply: (value: string) => void, type = 'number'): HTMLLabelElement {
+function field(label: string, value: string | number | undefined, apply: (value: string) => void, type = 'number'): HTMLLabelElement {
     const element = document.createElement('label'), input = document.createElement('input');
     element.textContent = label;
-    input.className = 'pde-input'; input.type = 'text'; input.value = String(value);
+    input.className = 'pde-input'; input.type = 'text'; input.value = value === undefined ? '' : String(value);
+    // undefined: the selected nodes differ here, as the weight table shows it.
+    if (value === undefined) input.placeholder = '여러 값';
     if (type === 'number') input.title = '수식 입력 가능: +, -, *, /, 괄호, pi, sin/cos/tan(라디안) · ↑↓로 1씩 증감 (Enter로 적용)';
-    let session: RigEdit | undefined, last = String(value);
+    let session: RigEdit | undefined, last = input.value;
     const run = (text: string) => {
         if (animating()) return;
         session ??= beginRigEdit(root);
@@ -217,11 +261,14 @@ function field(label: string, value: string | number, apply: (value: string) => 
     return element;
 }
 
-function vectorFields(label: string, value: Vec3, set: (next: Vec3) => void): HTMLElement {
+const shared = (values: number[]) => values.every(value => value === values[0]) ? Number(values[0].toFixed(6)) : undefined;
+
+/** X, Y and Z of the selected nodes' vectors; a typed axis is set on all of them. */
+function vectorFields(label: string, values: Vec3[], set: (axis: number, value: number) => void): HTMLElement {
     const element = document.createElement('div');
     element.className = 'bone-vector';
     element.append(Object.assign(document.createElement('span'), { textContent: label }),
-        ...['X', 'Y', 'Z'].map((axis, index) => field(axis, Number(value[index].toFixed(6)), text => { const next = [...value] as Vec3; next[index] = Number(text); set(next); })));
+        ...['X', 'Y', 'Z'].map((axis, index) => field(axis, shared(values.map(value => value[index])), text => set(index, Number(text)))));
     return element;
 }
 
@@ -236,48 +283,68 @@ function choice(label: string, value: string | undefined, options: { id: string;
     return element;
 }
 
+/**
+ * The primary's fields. With more bones (or nulls) selected, the fields of the primary's kind edit all of them and show "여러 값" where
+ * they differ, as the weight table does; the name and IK links belong to a single pick.
+ */
 function renderProperties(): void {
     const id = selectedRigNode(), found = id ? findRigNode(root, id) : undefined;
     properties.disabled = animating();
     if (!found) { properties.replaceChildren(); return; }
+    const picked = selectedRigNodes().flatMap(other => findRigNode(root, other) ?? []);
+    const bones = found.bone ? picked.flatMap(entry => entry.bone ? [{ armature: entry.armature, bone: entry.bone }] : []) : [];
+    const nulls = found.null ? picked.flatMap(entry => entry.null ?? []) : [];
     const node: RigArmature | RigBone | RigNull = found.bone ?? found.null ?? found.armature;
-    const children: HTMLElement[] = [field('이름', node.name, text => {
-        if (!text.trim() || text.length > 120) throw new Error('이름은 1~120자여야 합니다.');
-        node.name = text.trim();
-    }, 'text')];
-    if (found.bone) {
-        const bone = found.bone;
-        children.push(vectorFields('원점', bone.origin, next => {
-            const delta = next.map((value, axis) => value - bone.origin[axis]);
-            bone.origin = next;
-            // Children keep their offsets, as when the bone is moved with the gizmo.
-            for (const child of [...found.armature.bones, ...found.armature.nulls]) {
-                let parent = child.parent;
-                while (parent && parent !== bone.id) parent = found.armature.bones.find(entry => entry.id === parent)?.parent ?? null;
-                if (!parent) continue;
-                const at = 'origin' in child ? child.origin : child.position;
-                for (let axis = 0; axis < 3; axis++) at[axis] += delta[axis];
+    const children: HTMLElement[] = [];
+    if (bones.length < 2 && nulls.length < 2) {
+        const name = field('이름', node.name, text => {
+            if (!text.trim() || text.length > 120) throw new Error('이름은 1~120자여야 합니다.');
+            node.name = text.trim();
+        }, 'text');
+        name.dataset.rigName = '';
+        children.push(name);
+    }
+    if (bones.length) {
+        // Parents first: a selected child, carried by its parent's move, then lands on the typed origin too.
+        const depth = ({ armature, bone }: typeof bones[number]) => {
+            let count = 0;
+            for (let parent = bone.parent; parent; parent = armature.bones.find(entry => entry.id === parent)?.parent ?? null) count++;
+            return count;
+        };
+        bones.sort((a, b) => depth(a) - depth(b));
+        const sizes = (key: 'length' | 'width', label: string, message: string) => field(label, shared(bones.map(entry => entry.bone[key])), text => {
+            if (Number(text) < 0) throw new Error(message);
+            for (const { bone } of bones) bone[key] = Number(text);
+        });
+        children.push(vectorFields('원점', bones.map(entry => entry.bone.origin), (axis, value) => {
+            for (const { armature, bone } of bones) {
+                const delta = value - bone.origin[axis];
+                bone.origin[axis] = value;
+                // Children keep their offsets, as when the bone is moved with the gizmo.
+                for (const child of rigDescendants(armature, bone.id)) ('origin' in child ? child.origin : child.position)[axis] += delta;
             }
-        }), vectorFields('회전', bone.rotation, next => { bone.rotation = next; }),
-        field('길이', Number(bone.length.toFixed(6)), text => { if (Number(text) < 0) throw new Error('길이는 0 이상이어야 합니다.'); bone.length = Number(text); }),
-        field('폭', Number(bone.width.toFixed(6)), text => { if (Number(text) < 0) throw new Error('폭은 0 이상이어야 합니다.'); bone.width = Number(text); }));
-        if (bone.parent) {
+        }), vectorFields('회전', bones.map(entry => entry.bone.rotation), (axis, value) => { for (const { bone } of bones) bone.rotation[axis] = value; }),
+        sizes('length', '길이', '길이는 0 이상이어야 합니다.'), sizes('width', '폭', '폭은 0 이상이어야 합니다.'));
+        {
             const toggle = document.createElement('label'), box = document.createElement('input');
             toggle.textContent = '관절';
-            toggle.title = '이 본과 부모 본에만 가중치가 나뉜 디스플레이를 관절 조각으로: 굽힌 만큼 비스듬히 늘어나(시어) 위팔이 끝나는 바깥 모서리와 아래팔이 시작하는 바깥 모서리를 이어 굽은 틈을 메웁니다. 가중치 비율이 다른 관절 조각을 같은 자리에 여러 장 두면 굽힘을 나눠 맡아 둥글어집니다. 조각은 이 본의 원점(관절)을 가운데로 둔 얇은 판으로, 이 본의 회전이 0(부모와 일직선)일 때 모양으로 모델링하세요.';
-            box.type = 'checkbox'; box.checked = !!bone.joint;
-            box.onchange = () => edit(() => { if (box.checked) bone.joint = { start: 15, end: 45 }; else delete bone.joint; });
+            toggle.title = '이 본과 부모 본(또는 반대쪽을 향한 형제 본, 예: 몸통과 골반)에만 가중치가 나뉜 디스플레이를 관절 조각으로: 굽힌 만큼 비스듬히 늘어나(시어) 위팔이 끝나는 바깥 모서리와 아래팔이 시작하는 바깥 모서리를 이어 굽은 틈을 메웁니다. 가중치 비율이 다른 관절 조각을 같은 자리에 여러 장 두면 굽힘을 나눠 맡아 둥글어집니다. 조각은 이 본의 원점(관절)을 가운데로 둔 얇은 판으로, 이 본의 회전이 0(부모와 일직선)일 때 모양으로 모델링하세요.';
+            box.type = 'checkbox'; box.checked = bones.every(entry => entry.bone.joint);
+            box.indeterminate = !box.checked && bones.some(entry => entry.bone.joint);
+            box.onchange = () => edit(() => { for (const { bone } of bones) if (box.checked) bone.joint ??= { start: 15, end: 45 }; else delete bone.joint; });
             toggle.append(box);
             children.push(toggle);
         }
     }
-    if (found.null) {
-        const point = found.null, bones = found.armature.bones;
-        const set = (key: 'ikTarget' | 'ikSource' | 'ikPole', value: string | undefined) => { if (value) point[key] = value; else delete point[key]; };
-        children.push(vectorFields('위치', point.position, next => { point.position = next; }),
-            choice('IK 타깃 (체인 끝 본)', point.ikTarget, bones, value => set('ikTarget', value)),
-            choice('IK 소스 (체인 시작 본)', point.ikSource, bones, value => set('ikSource', value)),
-            choice('폴 (무릎·팔꿈치 방향)', point.ikPole, found.armature.nulls.filter(entry => entry !== point), value => set('ikPole', value)));
+    if (nulls.length) {
+        children.push(vectorFields('위치', nulls.map(point => point.position), (axis, value) => { for (const point of nulls) point.position[axis] = value; }));
+        if (nulls.length === 1) {
+            const point = nulls[0], bones = found.armature.bones;
+            const set = (key: 'ikTarget' | 'ikSource' | 'ikPole', value: string | undefined) => { if (value) point[key] = value; else delete point[key]; };
+            children.push(choice('IK 타깃 (체인 끝 본)', point.ikTarget, bones, value => set('ikTarget', value)),
+                choice('IK 소스 (체인 시작 본)', point.ikSource, bones, value => set('ikSource', value)),
+                choice('폴 (무릎·팔꿈치 방향)', point.ikPole, found.armature.nulls.filter(entry => entry !== point), value => set('ikPole', value)));
+        }
     }
     properties.replaceChildren(...children);
 }

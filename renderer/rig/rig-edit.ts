@@ -4,7 +4,7 @@ import { applyTransformHistoryState, captureTransformState, recordStateChange, r
 import { getInstanceMatrix, invalidateBatchBounds, objectRef, objectSlots, setInstanceMatrix, type ObjectBatch } from '../scene-store/object-access';
 import { removeAnimationTargets } from '../animation/animation-state';
 import type { AnimationData } from '../animation/animation-data';
-import { captureRig, restoreRig, rigData, rigGroupBones, rigJointBone, rigNodeIds, rigRestWorlds } from './rig-data';
+import { captureRig, restoreRig, rigData, rigGroupBones, rigJointBone, rigJointPartner, rigNodeIds, rigRestWorlds } from './rig-data';
 
 export function rigChanged(): void { window.dispatchEvent(new Event('pde:rig-changed')); }
 
@@ -45,9 +45,9 @@ export function beginRigEdit(root: Group) {
                 if (!start || !ref) continue;
                 blend.elements.fill(0);
                 let sum = 0;
-                // A joint piece rides with the parent bone only: blending two rest turns would shrink it a little on every edit.
+                // A joint piece rides with the bone across the joint only: blending two rest turns would shrink it a little on every edit.
                 const joint = rigJointBone(armature, weights);
-                for (const [bone, weight] of joint ? [[joint.parent!, 1] as const] : Object.entries(weights)) {
+                for (const [bone, weight] of joint ? [[rigJointPartner(armature, joint, weights)!, 1] as const] : Object.entries(weights)) {
                     const move = weight > 0 ? moves.get(bone) : undefined;
                     if (!move) continue;
                     for (let index = 0; index < 16; index++) blend.elements[index] += move.elements[index] * weight;

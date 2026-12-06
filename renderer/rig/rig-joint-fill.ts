@@ -11,23 +11,43 @@ export function boxCorners(shape: RigJointDisplay, space: Matrix4): Vector3[] {
 /** The four corners of the rigid arm's end face, in the modeled section frame and in the same order on both arms. */
 export function armContact(shapes: RigJointDisplay[], space: Matrix4, section: Box3, parent: boolean): Vector3[] | undefined {
     const center = section.getCenter(new Vector3()), size = section.getSize(new Vector3());
-    let best: Vector3[] | undefined, distance = Infinity;
-    for (const shape of shapes) {
+    const faces = shapes.map(shape => {
         const points = boxCorners(shape, space);
         const edges = [1, 2, 4].map(i => points[i].clone().sub(points[0]));
         const areas = edges.map((_, i) => Math.abs(new Vector3().crossVectors(edges[(i + 1) % 3], edges[(i + 2) % 3]).y));
         const axis = areas.indexOf(Math.max(...areas)), bit = 1 << axis;
         const positive = (edges[axis].y > 0) === parent;
         const face = points.filter((_, i) => Boolean(i & bit) === positive);
-        const bounds = new Box3().setFromPoints(face), at = bounds.getCenter(new Vector3());
+        const bounds = new Box3().setFromPoints(face);
+        return { face, bounds, at: bounds.getCenter(new Vector3()) };
+    });
+    let best: Vector3[] | undefined, distance = Infinity, level = 0;
+    for (const { face, bounds, at } of faces) {
         const d = bounds.min.distanceToSquared(section.min) + bounds.max.distanceToSquared(section.max);
         if (d >= distance || Math.abs(at.y - center.y) > Math.max(size.x, size.z) / 2
             || center.x <= bounds.min.x || center.x >= bounds.max.x || center.z <= bounds.min.z || center.z >= bounds.max.z) continue;
         const ordered: Vector3[] = [];
         for (const p of face) ordered[Number(p.x > at.x) + 2 * Number(p.z > at.z)] = p;
-        if ([0, 1, 2, 3].every(i => ordered[i])) { best = ordered; distance = d; }
+        if ([0, 1, 2, 3].every(i => ordered[i])) { best = ordered; distance = d; level = at.y; }
     }
-    return best;
+    if (!best) return best;
+    // An arm built from displays side by side (a 2x2 grid of tiles, say) ends in all of their faces, not one: the face grows in its own
+    // plane over the others ending about as far, within the section, so the fill spans the whole arm instead of one tile.
+    const origin = best[0], a = best[1].clone().sub(origin), b = best[2].clone().sub(origin), normal = new Vector3().crossVectors(a, b);
+    const da = new Vector3().crossVectors(b, normal), db = new Vector3().crossVectors(normal, a);
+    da.divideScalar(a.dot(da)); db.divideScalar(b.dot(db));
+    let [s0, s1, t0, t1] = [0, 1, 0, 1];
+    for (const { face, bounds, at } of faces) {
+        if (Math.abs(at.y - level) > Math.max(size.x, size.z) / 10 || bounds.max.x <= section.min.x || bounds.min.x >= section.max.x
+            || bounds.max.z <= section.min.z || bounds.min.z >= section.max.z) continue;
+        for (const p of face) {
+            const q = new Vector3(Math.min(Math.max(p.x, section.min.x), section.max.x), p.y, Math.min(Math.max(p.z, section.min.z), section.max.z)).sub(origin);
+            const s = q.dot(da), t = q.dot(db);
+            s0 = Math.min(s0, s); s1 = Math.max(s1, s); t0 = Math.min(t0, t); t1 = Math.max(t1, t);
+        }
+    }
+    const at = (s: number, t: number) => origin.clone().addScaledVector(a, s).addScaledVector(b, t);
+    return [at(s0, t0), at(s1, t0), at(s0, t1), at(s1, t1)];
 }
 
 /** A tile's part of the kept range [from, to] of the section, at least a sliver wide: a tile where nothing opens lies flat at the open part's edge. */

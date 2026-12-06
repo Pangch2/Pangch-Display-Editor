@@ -352,6 +352,20 @@ export function isHeadFaceDrawn(mesh: ObjectBatch, instanceId: number, faceIndex
         || (getInstanceHasHat(mesh, instanceId) !== false && getInstanceValue(mesh, instanceId, 'headLayerVisible') !== 0);
 }
 
+/** The batch's objects whose bounds the ray meets within its far distance, written to `target`: a coarse filter before exact tests. */
+export function batchRayCandidates(mesh: ObjectBatch, raycaster: Raycaster, target: number[]): number[] {
+    target.length = 0;
+    const tree = getBoundsTree(mesh);
+    if (!tree) return target;
+    localRay.copy(raycaster.ray).applyMatrix4(inverseWorldMatrix.copy(mesh.matrixWorld).invert());
+    const maxDistance = Number.isFinite(raycaster.far)
+        ? rangeEnd.copy(raycaster.ray.direction).multiplyScalar(raycaster.far).add(raycaster.ray.origin)
+            .applyMatrix4(inverseWorldMatrix).distanceTo(localRay.origin)
+        : Infinity;
+    collectCandidates(tree.root, tree.bounds, localRay, target, maxDistance);
+    return target;
+}
+
 export function intersectSceneInstances(
     raycaster: Raycaster,
     root: Group,
@@ -371,15 +385,7 @@ export function intersectSceneInstances(
 
         const mesh = object;
         const textLayout = instanceValueSize(mesh, 'textDisplayLayout') === 4;
-        const tree = getBoundsTree(mesh);
-        if (!tree) return;
-        localRay.copy(raycaster.ray).applyMatrix4(inverseWorldMatrix.copy(mesh.matrixWorld).invert());
-        const maxDistance = Number.isFinite(raycaster.far)
-            ? rangeEnd.copy(raycaster.ray.direction).multiplyScalar(raycaster.far).add(raycaster.ray.origin)
-                .applyMatrix4(inverseWorldMatrix).distanceTo(localRay.origin)
-            : Infinity;
-        candidates.length = 0;
-        collectCandidates(tree.root, tree.bounds, localRay, candidates, maxDistance);
+        if (!batchRayCandidates(mesh, raycaster, candidates).length) return;
         pickMesh.geometry = textLayout ? getTextDisplayPickGeometry(mesh.geometry) : mesh.geometry;
         pickMesh.material = mesh.material;
         for (const instanceId of candidates) {
