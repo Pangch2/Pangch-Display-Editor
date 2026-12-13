@@ -24,8 +24,8 @@ function clipCommands(clip: AnimationClip): Map<number, string[]> {
     for (const [tick, lines] of animationSoundCommands(clip)) commands.set(tick, [...commands.get(tick) ?? [], ...lines]);
     return commands;
 }
-/** parts: the passenger indices that have entries, ascending. passengers: how many the root carries. */
-export type BakedAnimation = { clips: BakedClip[]; parts: number[]; passengers?: number };
+/** parts: the passenger indices that have entries, ascending. passengers: how many the root carries. heads: animated player heads that keep their item, by passenger index. */
+export type BakedAnimation = { clips: BakedClip[]; parts: number[]; passengers?: number; heads?: Map<number, Compound> };
 
 /** keys: the texts of the keys bakePart writes; texts: every key's text. box: the model's box where the transformation applies, when known. */
 export type BakedSample = { id: string; signature: string; entity: Compound; transformation: SnbtValue; pose: string; matrix?: AnimationTransform;
@@ -492,6 +492,7 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
         loopDelay: Math.round((clip.loopDelay ?? 0) * ticksPerSecond / (clip.tickRate ?? ticksPerSecond)), commands: clipCommands(clip),
         frames: Array.from({ length: sampled[index].ticks[sampled[index].ticks.length - 1] + 1 }, () => new Map()) }));
     const animated: { part: number; dirtyKeys: string[]; swaps: boolean }[] = [];
+    const heads = new Map<number, Compound>();
     for (let part = 0; part < (count ?? 0); part++) {
         // Keys in order of appearance; a key is dirty where a sample writes it unlike the first one.
         const first = sampled[0].parts[part][0], keys = new Set(first.keys.keys()), dirty = new Set<string>();
@@ -506,6 +507,8 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
             for (const key of sample.keys.keys()) if (!keys.has(key)) { keys.add(key); dirty.add(key); }
         }
         if (moving) animated.push({ part, dirtyKeys: [...keys].filter(key => dirty.has(key)), swaps });
+        const item = first.entity.item;
+        if (moving && !swaps && !dirty.has('item') && first.id === 'item_display' && isCompound(item) && String(item.id).replace(/^minecraft:/, '') === 'player_head') heads.set(part, item);
     }
     if (!animated.length) throw new Error('애니메이션에서 움직이는 디스플레이가 없습니다.');
     // The client starts an interpolation on its first tick after the packet, which drifts against server ticks.
@@ -546,5 +549,5 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
         const final = quality.merge && quality.preroll ? prepared.map(part => bakePrepared(part, breaks, quality).entries) : baked.map(({ entries }) => entries);
         animated.forEach(({ part }, position) => { for (const [gameTick, entry] of final[position]) clips[index].frames[gameTick].set(part, entry); });
     }
-    return { clips, parts: animated.map(({ part }) => part), passengers: count, summon: summon! };
+    return { clips, parts: animated.map(({ part }) => part), passengers: count, heads, summon: summon! };
 }

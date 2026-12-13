@@ -1,11 +1,23 @@
 import { strToU8, zipSync } from 'fflate';
-import { stringifySnbt, type SnbtValue } from '../../export/snbt';
+import { SnbtLiteral, snbtNumber, stringifySnbt, type SnbtValue } from '../../export/snbt';
 import type { Compound } from '../../export/summon-command';
 import type { BakedAnimation, BakedEntry } from './animation-bake';
 
 // Minecraft 26.3: version.json pack_version.data_major, CommandFunction.checkCommandLineLength.
 const dataFormat = 121;
 const lineLimit = 2_000_000;
+
+// Strings only, so the loot table's JSON decodes to the same item (JSON cannot type a profile id's int array).
+const plain = (value: SnbtValue): boolean => typeof value === 'string' || (Array.isArray(value) ? value.every(plain)
+    : typeof value === 'object' && !(value instanceof SnbtLiteral) && Object.values(value).every(plain));
+/** A player head item as a loot entry, when nothing but its profile is set. */
+function headLoot(item: Compound): object | undefined {
+    const { id, count, components, ...rest } = item;
+    if (Object.keys(rest).length || (count !== undefined && snbtNumber(count) !== 1)) return undefined;
+    if (components === undefined) return { type: 'item', name: String(id) };
+    if (!plain(components) || Object.keys(components).some(key => !/^(minecraft:)?profile$/.test(key))) return undefined;
+    return { type: 'item', name: String(id), modifier: { type: 'set_components', components } };
+}
 
 const identifier = (name: string) => name.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
 export function animationNamespace(name: string): string { return identifier(name) || 'pde'; }
@@ -45,6 +57,18 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     // A new entity rides last, so a part that changes type leaves the summon order.
     const swapping = new Set(baked.parts.filter(part => baked.clips.some(clip => clip.frames.some(frame => frame.get(part)?.k))));
     let swaps = false;
+    // Heads keeping their item are emptied before a run's write, so its whole-entity save and load skip the item codec, and get it back
+    // from ns:head after it (measured on a 26.3 server, 49 roots of 133 parts with 107 heads: 24% less tick time).
+    const heads = new Map<number, object>();
+    for (const [part, item] of baked.heads ?? []) {
+        const loot = headLoot(item);
+        if (loot && rank.has(part) && !swapping.has(part)) heads.set(rank.get(part)!, loot);
+    }
+    const headRanks = [...heads.keys()].sort((a, b) => a - b);
+    // Emptying and refilling are two more lines over every passenger (~0.3 µs each) against ~9 µs saved per head written.
+    // shortcut: both costs come from one 26.3 benchmark of that model; measure again to tune the 15.
+    const looted = (count: number) => count > 0 && (baked.passengers === undefined || count * 15 >= baked.passengers);
+    let looting = false;
 
     // The commands applying one entry to its passenger, and its merged keys. The type swap comes last: it kills the old entity.
     // durations: the interpolation_duration each part was last sent in this clip. The entity saves it, so it is not sent again.
@@ -123,8 +147,11 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
                 for (let from = 0; from < values.length;) {
                     let to = from + 1, length = head.length + values[from].length + 1;
                     while (to < values.length && length + values[to].length + 1 <= lineLimit) length += values[to++].length + 1;
-                    show.push(head + values.slice(from, to).reverse().join(',') + ']',
-                        `execute ${riders} if score @s ${ns}.i matches ${run[from][0]}..${run[to - 1][0]} run function ${ns}:zz/take_${lone ? 't' : 'm'}`);
+                    const select = `execute ${riders} if score @s ${ns}.i matches ${run[from][0]}..${run[to - 1][0]}`;
+                    const swap = looted(run.slice(from, to).filter(([at]) => heads.has(at)).length) ? `${select} if entity @s[tag=${ns}.h] run` : '';
+                    looting ||= !!swap;
+                    show.push(head + values.slice(from, to).reverse().join(',') + ']', ...swap ? [`${swap} item replace entity @s contents with air`] : [],
+                        `${select} run function ${ns}:zz/take_${lone ? 't' : 'm'}`, ...swap ? [`${swap} loot replace entity @s contents loot ${ns}:head`] : []);
                     from = to;
                 }
             }
@@ -138,6 +165,11 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
         });
         tree(`c${index}/d`, `${ns}.t`, ticks, tick => `${ns}:c${index}/${tick}/b`);
     });
+    // A binary search on the rank; only tagged heads run it, so each half's last rank needs no condition.
+    const below = (max: number) => ({ type: 'entity_scores', entity: 'this', scores: { [`${ns}.i`]: { max } } });
+    const search = (keys: number[]): object => keys.length === 1 ? heads.get(keys[0])! : { type: 'alternatives', children: [
+        { ...search(keys.slice(0, keys.length >> 1)), condition: below(keys[(keys.length >> 1) - 1]) }, search(keys.slice(keys.length >> 1))] };
+    if (looting) files.set(`data/${ns}/loot_table/head.json`, JSON.stringify({ pools: [{ rolls: 1, entries: [search(headRanks)] }] }));
     for (const text of files.values()) if (text.split('\n').some(line => line.length > lineLimit)) throw new Error('한 디스플레이의 프레임 데이터가 mcfunction 한 줄 제한(2,000,000자)을 넘습니다.');
     // Roots numbered by another export of this pack stop (zz/step) and are numbered again when played (zz/p<clip>).
     let stamp = 0;
@@ -231,9 +263,14 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     fn('zz/join', [`$data modify storage ${rt} u.u set value "${bytes.map(index => `$(h${index})${[3, 5, 7, 9].includes(index) ? '-' : ''}`).join('')}"`]);
     // Parts are found by summon order, so they are numbered before anything is replaced: #p counts the passengers,
     // #h is the next animated passenger's place and #r its rank.
-    fn('zz/init', [`execute ${riders} run scoreboard players reset @s ${ns}.i`, `scoreboard players set #p ${ns}.i 0`, `scoreboard players set #r ${ns}.i 0`,
+    // The heads a run empties and refills carry ns.h, given by rank once numbered.
+    const spans: [number, number][] = [];
+    if (looting) for (const at of headRanks) { const last = spans[spans.length - 1]; if (last?.[1] === at - 1) last[1] = at; else spans.push([at, at]); }
+    fn('zz/init', [`execute ${riders} run scoreboard players reset @s ${ns}.i`, ...looting ? [`execute ${riders} run tag @s remove ${ns}.h`] : [],
+        `scoreboard players set #p ${ns}.i 0`, `scoreboard players set #r ${ns}.i 0`,
         `data modify storage ${rt} n set from storage ${anim} a`, `execute store result score #h ${ns}.i run data get storage ${rt} n[-1]`,
-        `execute ${riders} run function ${ns}:zz/number`, `scoreboard players operation @s ${ns}.v = #v ${ns}.v`]);
+        `execute ${riders} run function ${ns}:zz/number`, ...spans.map(([low, high]) => `execute ${riders} if score @s ${ns}.i matches ${low}..${high} run tag @s add ${ns}.h`),
+        `scoreboard players operation @s ${ns}.v = #v ${ns}.v`]);
     fn('zz/number', [`execute if score #p ${ns}.i = #h ${ns}.i run function ${ns}:zz/own`, `scoreboard players add #p ${ns}.i 1`]);
     fn('zz/own', [`scoreboard players operation @s ${ns}.i = #r ${ns}.i`, `scoreboard players add #r ${ns}.i 1`, `data remove storage ${rt} n[-1]`,
         `execute store result score #h ${ns}.i run data get storage ${rt} n[-1]`]);

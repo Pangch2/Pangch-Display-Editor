@@ -26,8 +26,8 @@ const SPRITE_ATLAS_DIR = path.join(CACHE_DIR, 'sprite-atlases');
 const KEY_MAPPING_DIR = path.join(CACHE_DIR, 'key-mapping');
 const KEY_MAPPING_ORDER_PATH = path.join(KEY_MAPPING_DIR, '.order');
 const BRUSH_DIR = path.join(CACHE_DIR, 'brush');
-const clientUrl = 'https://piston-data.mojang.com/v1/objects/20d822c927fd9b3246f72b5af93b1e4f8e410d74/client.jar';
-const serverUrl = 'https://piston-data.mojang.com/v1/objects/5c4d729eca710d0a83b2d54a2cc94216b568385c/server.jar';
+const clientUrl = 'https://piston-data.mojang.com/v1/objects/b8967e09e2fa0ef9919b7affbaced5fb2598c2a8/client.jar';
+const serverUrl = 'https://piston-data.mojang.com/v1/objects/5beed0a6d37bae91cc6553a71298a7c3db0af5e8/server.jar';
 // ko_kr.json from the clientUrl version's asset index (26.4-snapshot-8, index 36); update it with clientUrl.
 const koreanLangUrl = 'https://resources.download.minecraft.net/70/702c1dc221325d7c88ef585e13b9fd2995f364f1';
 const KOREAN_LANG_PATH = path.join(CACHE_DIR, 'assets', 'minecraft', 'lang', 'ko_kr.json');
