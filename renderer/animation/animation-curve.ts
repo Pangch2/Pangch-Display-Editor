@@ -1,10 +1,12 @@
 // The curve belongs to the segment ending at a key; absent means linear.
-export const animationEasings = ['sine-in', 'sine-out', 'sine-in-out', 'back-in', 'back-out', 'elastic-in', 'elastic-out', 'bounce-in', 'bounce-out'] as const;
+export const animationEasings = (['sine', 'quad', 'cubic', 'quart', 'quint', 'expo', 'circ', 'back', 'elastic', 'bounce'] as const)
+    .flatMap(name => [`${name}-in`, `${name}-out`, `${name}-in-out`] as const);
 export type AnimationEasing = typeof animationEasings[number];
 // Piecewise cubic Bezier from (0, 0) to (1, 1): x is segment time, y is progress. Handles are absolute points.
 export type CurvePoint = { x: number; y: number; in?: [number, number]; out?: [number, number] };
 export type BezierCurve = { points: CurvePoint[] };
-export type AnimationCurve = 'step' | AnimationEasing | [number, number, number, number] | BezierCurve;
+// 'bezier' runs each axis along the keys' value handles (animation-handles.ts); as a progress curve it is linear.
+export type AnimationCurve = 'step' | 'bezier' | AnimationEasing | [number, number, number, number] | BezierCurve;
 // 0 and 2 are the legacy start/end handles; on a point curve they mean the first point's out and last point's in.
 export type CurveTarget = 0 | 2 | { point: number; handle?: 'in' | 'out' };
 
@@ -15,28 +17,34 @@ const cubic = (t: number, a: number, b: number, c: number, d: number) =>
 const finite = (value: unknown, length: number): value is number[] =>
     Array.isArray(value) && value.length === length && value.every(Number.isFinite);
 
+const bounceOut = (t: number): number => {
+    if (t < 1 / 2.75) return 7.5625 * t * t;
+    if (t < 2 / 2.75) return 7.5625 * (t -= 1.5 / 2.75) * t + .75;
+    if (t < 2.5 / 2.75) return 7.5625 * (t -= 2.25 / 2.75) * t + .9375;
+    return 7.5625 * (t -= 2.625 / 2.75) * t + .984375;
+};
+// The in form of each easing; out mirrors it and in-out joins half of each (easings.net, expo scaled to end exactly at 0 and 1).
+const easeIn: Record<string, (t: number) => number> = {
+    sine: t => 1 - Math.cos(t * Math.PI / 2), quad: t => t ** 2, cubic: t => t ** 3, quart: t => t ** 4, quint: t => t ** 5,
+    expo: t => (2 ** (10 * t) - 1) / 1023, circ: t => 1 - Math.sqrt(Math.max(0, 1 - t * t)),
+    back: t => 2.70158 * t ** 3 - 1.70158 * t ** 2,
+    elastic: t => -(2 ** (10 * t - 10)) * Math.sin((10 * t - 10.75) * 2 * Math.PI / 3),
+    bounce: t => 1 - bounceOut(1 - t),
+};
+const easingParts = (curve: AnimationEasing) => {
+    const index = curve.indexOf('-');
+    return [curve.slice(0, index), curve.slice(index + 1)] as [string, 'in' | 'out' | 'in-out'];
+};
+
 function easing(curve: AnimationEasing, amount: number): number {
-    const bounce = (t: number): number => {
-        if (t < 1 / 2.75) return 7.5625 * t * t;
-        if (t < 2 / 2.75) return 7.5625 * (t -= 1.5 / 2.75) * t + .75;
-        if (t < 2.5 / 2.75) return 7.5625 * (t -= 2.25 / 2.75) * t + .9375;
-        return 7.5625 * (t -= 2.625 / 2.75) * t + .984375;
-    };
-    switch (curve) {
-        case 'sine-in': return 1 - Math.cos(amount * Math.PI / 2);
-        case 'sine-out': return Math.sin(amount * Math.PI / 2);
-        case 'sine-in-out': return (1 - Math.cos(Math.PI * amount)) / 2;
-        case 'back-in': return 2.70158 * amount ** 3 - 1.70158 * amount ** 2;
-        case 'back-out': return 1 + 2.70158 * (amount - 1) ** 3 + 1.70158 * (amount - 1) ** 2;
-        case 'elastic-in': return -(2 ** (10 * amount - 10)) * Math.sin((10 * amount - 10.75) * 2 * Math.PI / 3);
-        case 'elastic-out': return 2 ** (-10 * amount) * Math.sin((10 * amount - .75) * 2 * Math.PI / 3) + 1;
-        case 'bounce-in': return 1 - bounce(1 - amount);
-        case 'bounce-out': return bounce(amount);
-    }
+    const [name, mode] = easingParts(curve), ease = easeIn[name];
+    if (mode === 'in') return ease(amount);
+    if (mode === 'out') return 1 - ease(1 - amount);
+    return amount < .5 ? ease(2 * amount) / 2 : 1 - ease(2 - 2 * amount) / 2;
 }
 
-// Solves x(t) = amount on one monotonic segment and returns its y.
-function segmentAmount(amount: number, x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number): number {
+// Solves x(t) = amount on one segment whose x never decreases and returns its y.
+export function segmentAmount(amount: number, x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number): number {
     let low = 0, high = 1;
     for (let i = 0; i < 32; i++) {
         const t = (low + high) / 2;
@@ -48,7 +56,7 @@ function segmentAmount(amount: number, x0: number, y0: number, x1: number, y1: n
 
 export function curveAmount(curve: AnimationCurve | undefined, amount: number): number {
     if (curve === 'step') return amount < 1 ? 0 : 1;
-    if (!curve || amount <= 0 || amount >= 1) return amount;
+    if (!curve || curve === 'bezier' || amount <= 0 || amount >= 1) return amount;
     if (typeof curve === 'string') return easing(curve, amount);
     if (Array.isArray(curve)) return segmentAmount(amount, 0, 0, curve[0], curve[1], curve[2], curve[3], 1, 1);
     const points = curve.points;
@@ -64,7 +72,7 @@ export function curveAmount(curve: AnimationCurve | undefined, amount: number): 
 
 // Each x stays inside its segment and handles never cross, which keeps time monotonic and survives subdivision.
 export function validAnimationCurve(curve: unknown): curve is AnimationCurve {
-    if (curve === 'step' || animationEasings.includes(curve as AnimationEasing)) return true;
+    if (curve === 'step' || curve === 'bezier' || animationEasings.includes(curve as AnimationEasing)) return true;
     if (finite(curve, 4)) return curve[0] >= 0 && curve[0] <= curve[2] && curve[2] <= 1;
     const points = (curve as BezierCurve | null | undefined)?.points;
     if (!Array.isArray(points) || points.length < 2 || points.length > maxCurvePoints) return false;
@@ -80,19 +88,24 @@ export function validAnimationCurve(curve: unknown): curve is AnimationCurve {
 
 // Cubic Hermite pieces with x handles at thirds, so time stays linear inside each piece.
 function fitEasing(name: AnimationEasing): BezierCurve {
-    const e = 1e-5, f = (t: number) => easing(name, t);
-    const right = (t: number) => (-3 * f(t) + 4 * f(t + e) - f(t + 2 * e)) / (2 * e);
-    const left = (t: number) => (3 * f(t) - 4 * f(t - e) + f(t - 2 * e)) / (2 * e);
+    const f = (t: number) => easing(name, t);
+    const right = (t: number, e: number) => (-3 * f(t) + 4 * f(t + e) - f(t + 2 * e)) / (2 * e);
+    const left = (t: number, e: number) => (3 * f(t) - 4 * f(t - e) + f(t - 2 * e)) / (2 * e);
     const value = (t: number) => t <= 0 ? 0 : t >= 1 ? 1 : f(t);
-    // Bounce changes direction instantly; its kinks become points with separate handles.
-    const breaks = name === 'bounce-out' ? [0, 1, 2, 2.5, 2.75].map(t => t / 2.75)
-        : name === 'bounce-in' ? [0, .25, .75, 1.75, 2.75].map(t => t / 2.75) : [0, 1];
+    // Bounce changes direction instantly and in-out halves meet at 0.5; kinks become points with separate handles.
+    const [kind, mode] = easingParts(name);
+    const kinks = kind === 'bounce' ? [0, 1, 2, 2.5, 2.75].map(t => 1 - t / 2.75) : [0, 1];
+    const breaks = [...new Set(mode === 'in' ? kinks : mode === 'out' ? kinks.map(t => 1 - t)
+        : kinks.flatMap(t => [t / 2, 1 - t / 2]))].sort((a, b) => a - b);
     const points: CurvePoint[] = [{ x: 0, y: 0 }];
     const fit = (a: number, b: number) => {
-        const h = (b - a) / 3, out: [number, number] = [a + h, value(a) + right(a) * h], into: [number, number] = [b - h, value(b) - left(b) * h];
+        // Differences shrink with the piece and slopes stay within 3× the secant (Fritsch–Carlson), so circ's vertical tangents converge.
+        const h = (b - a) / 3, e = Math.min(1e-5, h / 64), limit = 3 * Math.abs(value(b) - value(a)) / (b - a);
+        const slope = (d: number) => clamp(d, -limit, limit);
+        const out: [number, number] = [a + h, value(a) + slope(right(a, e)) * h], into: [number, number] = [b - h, value(b) - slope(left(b, e)) * h];
         let error = 0;
         for (let i = 1; i < 16; i++) error = Math.max(error, Math.abs(cubic(i / 16, value(a), out[1], into[1], value(b)) - f(a + 3 * h * i / 16)));
-        if (error > 4e-4 && b - a > 1 / 128) { fit(a, (a + b) / 2); fit((a + b) / 2, b); return; }
+        if (error > 4e-4 && b - a > 1 / 65536) { fit(a, (a + b) / 2); fit((a + b) / 2, b); return; }
         points[points.length - 1].out = out;
         points.push({ x: b, y: value(b), in: into });
     };
@@ -103,7 +116,7 @@ function fitEasing(name: AnimationEasing): BezierCurve {
 const presetCurves = new Map<AnimationEasing, BezierCurve>();
 // Always a fresh copy, so callers may edit it.
 export function toBezierCurve(curve: AnimationCurve | undefined): BezierCurve {
-    if (curve === 'step') throw new Error('단계 보간은 곡선 점으로 바꿀 수 없습니다.');
+    if (curve === 'step' || curve === 'bezier') throw new Error('단계·베지어 보간은 곡선 점으로 바꿀 수 없습니다.');
     if (typeof curve === 'string') {
         let preset = presetCurves.get(curve);
         if (!preset) presetCurves.set(curve, preset = fitEasing(curve));

@@ -41,7 +41,7 @@ import { commitFocusedProjectEdit, settleCurrentProjectEdits } from '../../save/
 import { isShortcutHeld, isShortcutPressed, matchesShortcut } from '../../controls/input/shortcuts';
 import { dragDeltaMatrix, dragSelectedAttributeName } from '../../entity-material';
 import { oklchToRgb, openColorPicker, rgbToOklch } from '../common/color-picker';
-import { closeWithAnimation, openWithAnimation } from '../common/ui-open-close.js';
+import { closeOnBackdropClick, closeWithAnimation, openWithAnimation } from '../common/ui-open-close.js';
 import { isSceneObjectVisible } from '../../controls/scene-visibility';
 import { getBatchMatrixVersion, getInstanceHasHat, getInstanceValue, getInstanceValues, getInstanceWorldMatrix as getBatchInstanceWorldMatrix, instanceValueSize,
     isObjectBatch, objectUuidAt, setInstanceValues, type ObjectBatch, type ObjectRef } from '../../scene-store/object-access';
@@ -2298,9 +2298,7 @@ function createBrushEditor(): void {
   document.body.append(brushEditor);
   brushEditor.querySelector('[data-close]')!.addEventListener('click', closeBrushEditor);
   brushEditor.querySelector('[data-save]')!.addEventListener('click', () => void saveBrushEditor());
-  brushEditor.addEventListener('click', event => {
-    if (event.target === brushEditor) closeBrushEditor();
-  });
+  closeOnBackdropClick(brushEditor, closeBrushEditor);
   const color = brushEditor.querySelector<HTMLInputElement>('#head-brush-color')!;
   const alpha = brushEditor.querySelector<HTMLInputElement>('#head-brush-alpha')!;
   const updateColor = () => {

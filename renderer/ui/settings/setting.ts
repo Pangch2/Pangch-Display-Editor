@@ -1,5 +1,5 @@
 import { blockbenchScaleMode, toggleBlockbenchScaleMode } from '../../controls/gizmo/blockbench-scale';
-import { closeWithAnimation, openWithAnimation } from '../common/ui-open-close.js';
+import { closeOnBackdropClick, closeWithAnimation, openWithAnimation } from '../common/ui-open-close.js';
 import { handleExpandCollapseShortcut } from '../common/expand-collapse';
 import { initDragAlignInput, initDragValueInput } from '../common/drag-value-input';
 import { loadedObjectGroup } from '../../load-project/pbde/upload-pbde';
@@ -41,6 +41,7 @@ overlay.innerHTML = `
             <label class="settings-row"><span>카메라 FOV</span><span class="settings-range"><input id="camera-fov" type="range" min="20" max="120" value="80"><output>80°</output></span></label>
             <label class="settings-row"><span>렌더 해상도</span><span class="settings-select"><select id="render-scale"><option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option></select><span class="lucide-icon">&#xE06D;</span></span></label>
             <label class="settings-row"><span>텍스쳐 추가방식</span><span class="settings-select"><select id="head-atlas-layout"><option value="default">기본</option><option value="blockbench">블록벤치식 박스 배치</option></select><span class="lucide-icon">&#xE06D;</span></span></label>
+            <label class="settings-row" title="블록·아이템 창 위에 마인크래프트 크리에이티브 인벤토리처럼 탭을 표시합니다"><span>크리에이티브 인벤토리</span><span class="settings-row-toggle"><input id="creative-inventory" type="checkbox"></span></label>
             <label class="settings-row"><span>격자/XYZ축 높이</span><span class="settings-row-toggle"><input id="grid-axes-visible" type="checkbox" checked><input id="grid-height" type="text" inputmode="decimal" value="0"></span></label>
           </fieldset>
           <fieldset>
@@ -688,6 +689,11 @@ gizmoDistanceScaleInput.addEventListener('change', () => {
   localStorage.setItem('pdeGizmoDistanceScale', String(gizmoDistanceScaleInput.checked));
   window.dispatchEvent(new Event('pde:gizmo-drag-values-changed'));
 });
+const creativeInventoryInput = overlay.querySelector<HTMLInputElement>('#creative-inventory')!;
+creativeInventoryInput.checked = localStorage.getItem('pdeCreativeInventory') === 'true';
+creativeInventoryInput.addEventListener('change', () => {
+  localStorage.setItem('pdeCreativeInventory', String(creativeInventoryInput.checked));
+});
 initDragAlignInput(overlay.querySelector<HTMLInputElement>('#drag-align')!);
 overlay.querySelectorAll<HTMLElement>('.settings-drag-value').forEach(initDragValueInput);
 
@@ -728,9 +734,7 @@ overlay.querySelector<HTMLButtonElement>('#force-gc')!.addEventListener('click',
 
 settingsButton.addEventListener('click', () => { openSettings(); });
 closeButton.addEventListener('click', closeSettings);
-overlay.addEventListener('click', event => {
-  if (event.target === overlay) closeSettings();
-});
+closeOnBackdropClick(overlay, closeSettings);
 overlay.addEventListener('keydown', event => {
   if (handleExpandCollapseShortcut(event, () => false)) return;
   if (event.key === 'Escape') {

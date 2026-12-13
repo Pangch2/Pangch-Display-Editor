@@ -1283,6 +1283,48 @@
   color: #f0f0f0;
 }
 
+.block-item-search-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 6px 8px 0;
+  border-bottom: 1px solid #45454a;
+  background: #1e1e21;
+}
+
+.block-item-search-tabs[hidden] {
+  display: none;
+}
+
+.block-item-search-window .block-item-search-tabs button {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 34px;
+  border: 1px solid #3a3a3e;
+  border-bottom: 0;
+  border-radius: 6px 6px 0 0;
+  background: #1b1b1e;
+}
+
+.block-item-search-window .block-item-search-tabs button:hover {
+  background: #2c2c30;
+}
+
+/* The selected tab rises and covers the bar's bottom border, joining the window like Minecraft's. */
+.block-item-search-window .block-item-search-tabs button[aria-pressed="true"] {
+  height: 40px;
+  margin-bottom: -1px;
+  border-color: #45454a;
+  background: #252528;
+}
+
+.block-item-search-tabs canvas {
+  display: block;
+  width: 26px;
+  max-width: 100%;
+  margin: auto;
+}
+
 .block-item-search-content {
   min-height: 0;
   flex: 1;
@@ -1341,4 +1383,59 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sprite-atlas-search-grid.search-picker-icons {
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+}
+
+.block-item-search-window .search-picker-icons button {
+  grid-template-rows: minmax(0, 1fr) auto;
+  height: 96px;
+}
+
+.block-item-search-window .search-picker-icons button[data-muted] {
+  color: #8a8a92;
+}
+
+.search-picker-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 4px;
+  text-align: left;
+}
+
+.search-picker-list > div {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+}
+
+.block-item-search-window .search-picker-list button {
+  height: 28px;
+  border: 1px solid #3a3a3e;
+  background: #252528;
+  color: #f0f0f0;
+  font-size: 12px;
+}
+
+.block-item-search-window .search-picker-list button:not(.search-picker-play) {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  padding: 0 8px;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.block-item-search-window .search-picker-list button[aria-pressed="true"] {
+  border-color: #ef3751;
+}
+
+.block-item-search-window .search-picker-list .search-picker-play {
+  flex: none;
+  width: 28px;
+  font-size: 11px;
 }

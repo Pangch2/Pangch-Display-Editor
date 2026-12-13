@@ -1,7 +1,7 @@
 import { getActiveProjectId, replaceProject } from '../../load-project/pbde/upload-pbde';
 import { saveProject } from '../../save/save-project';
 import { isProjectDirty } from '../../save/save-state';
-import { openWithAnimation, closeWithAnimation } from '../common/ui-open-close.js';
+import { openWithAnimation, closeWithAnimation, closeOnBackdropClick } from '../common/ui-open-close.js';
 
 export function openNewProjectDialog(): void {
     const projectId = getActiveProjectId();
@@ -54,10 +54,7 @@ export function openUnsavedChangesDialog(title: string, proceed: () => void): vo
         if (!busy) void close();
     };
     dialog.addEventListener('cancel', cancel);
-    dialog.addEventListener('click', event => {
-        const rect = dialog.getBoundingClientRect();
-        if (event.target === dialog && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) cancel(event);
-    });
+    closeOnBackdropClick(dialog, cancel);
     dialog.addEventListener('keydown', event => {
         if (event.key === 'Escape') cancel(event);
         event.stopPropagation();

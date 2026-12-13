@@ -2011,7 +2011,7 @@ function handlePropertySectionResize(entries: ResizeObserverEntry[]): void {
     if (heightChanged || viewportChanged) schedulePropertySectionRender();
 }
 
-const jointLockedTitle = '관절 미리보기가 켜져 있는 동안 관절 조각은 옮길 수 없습니다.';
+const jointLockedTitle = '관절·IK 미리보기가 켜져 있는 동안 관절 조각과 IK 체인에 바인딩된 디스플레이는 옮길 수 없습니다.';
 /** Transform rows of a joint piece under the joint preview: shown, not editable. */
 function lockTransformParts(parts: Element[]): void {
     for (const part of parts as HTMLElement[]) {

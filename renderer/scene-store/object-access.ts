@@ -382,6 +382,8 @@ export function getInstanceModelMatrix(batch: ObjectBatch, instanceId: number, o
 
 const hashFloat = new Float32Array(1);
 const hashWord = new Uint32Array(hashFloat.buffer);
+// A multiply only carries bits upward: without the shift, snapped moves (±2 changes only a float's top bits) cancel out across rows.
+const mixHash = (hash: number, word: number): number => { hash = Math.imul(hash ^ word, 16777619); return hash ^ (hash >>> 15); };
 
 /** A hash of the matrices and named per-object values of slots [start, end): a different hash means a changed row. */
 export function hashInstanceRows(batch: ObjectBatch, start: number, end: number, names: readonly string[] = []): number {
@@ -392,10 +394,10 @@ export function hashInstanceRows(batch: ObjectBatch, start: number, end: number,
     let hash = 2166136261;
     for (let instanceId = start; instanceId < end; instanceId++) {
         const at = rowOf(instanceMatrix as unknown as InstanceArray, instanceId);
-        for (let element = 0; element < 16; element++) hash = Math.imul(hash ^ words[at + element], 16777619);
+        for (let element = 0; element < 16; element++) hash = mixHash(hash, words[at + element]);
         for (const attribute of values) for (let component = 0; component < attribute.itemSize; component++) {
             hashFloat[0] = attribute.getComponent(instanceId, component);
-            hash = Math.imul(hash ^ hashWord[0], 16777619);
+            hash = mixHash(hash, hashWord[0]);
         }
     }
     return hash >>> 0;

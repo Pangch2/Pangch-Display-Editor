@@ -1,15 +1,29 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import { constants, zstdCompressSync } from 'node:zlib';
 
 export type ProjectSaveResult = { success: boolean; canceled?: boolean; path?: string; error?: string };
 
+const zstdOptions = { params: { [constants.ZSTD_c_compressionLevel]: 3, [constants.ZSTD_c_checksumFlag]: 1 } };
+
 export function compressPdeProject(data: Uint8Array): Buffer<ArrayBuffer> {
-    return zstdCompressSync(data, { params: {
-        [constants.ZSTD_c_compressionLevel]: 3,
-        [constants.ZSTD_c_checksumFlag]: 1
-    } });
+    return zstdCompressSync(data, zstdOptions);
+}
+
+// The sync call on a worker: zlib's async zstd stream frames the same data differently (and appends an empty frame).
+const compressWorker = `const { parentPort, workerData } = require('node:worker_threads');
+parentPort.postMessage(require('node:zlib').zstdCompressSync(workerData.data, workerData.options));`;
+
+/** compressPdeProject's bytes, off the main process thread so a large project doesn't freeze the window. */
+export function compressPdeProjectAsync(data: Uint8Array): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+        const worker = new Worker(compressWorker, { eval: true, workerData: { data, options: zstdOptions } });
+        worker.once('message', (result: Uint8Array) => resolve(Buffer.from(result.buffer, result.byteOffset, result.byteLength)));
+        worker.once('error', reject);
+        worker.once('exit', code => reject(new Error(`zstd worker exited (${code})`)));
+    });
 }
 
 export class ProjectFileStore {

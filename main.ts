@@ -3,9 +3,11 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs/promises';
 import { zstdDecompressSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { trimProcessWorkingSets } from './memory-cleanup.js';
 import { minecraftAssetPrefixes as requiredPrefixes, unzipMinecraftFiles, writeMinecraftAssets } from './minecraft-assets.js';
 import { downloadMinecraftFiles } from './minecraft-download.js';
+import { readMinecraftSoundAsset } from './minecraft-sounds.js';
 import { initHeadTextureService } from './renderer/player-head-service/head-texture-service.js';
 import { ProjectFileStore } from './renderer/save/project-file-store.js';
 import { AutoSaveFileStore } from './renderer/save/auto/auto-save-file-store.js';
@@ -19,13 +21,16 @@ const __dirname = path.dirname(__filename);
 const CACHE_DIR = path.join(app.getPath('userData'), 'pde-asset-cache-v1');
 const autoSaveDirectory = path.join(CACHE_DIR, 'auto-save');
 const ASSET_CACHE_READY_PATH = path.join(CACHE_DIR, '.assets-complete');
-const registryCacheId = 'server-jar-v2';
+const registryCacheId = 'server-jar-v3';
 const SPRITE_ATLAS_DIR = path.join(CACHE_DIR, 'sprite-atlases');
 const KEY_MAPPING_DIR = path.join(CACHE_DIR, 'key-mapping');
 const KEY_MAPPING_ORDER_PATH = path.join(KEY_MAPPING_DIR, '.order');
 const BRUSH_DIR = path.join(CACHE_DIR, 'brush');
 const clientUrl = 'https://piston-data.mojang.com/v1/objects/20d822c927fd9b3246f72b5af93b1e4f8e410d74/client.jar';
 const serverUrl = 'https://piston-data.mojang.com/v1/objects/5c4d729eca710d0a83b2d54a2cc94216b568385c/server.jar';
+// ko_kr.json from the clientUrl version's asset index (26.4-snapshot-8, index 36); update it with clientUrl.
+const koreanLangUrl = 'https://resources.download.minecraft.net/70/702c1dc221325d7c88ef585e13b9fd2995f364f1';
+const KOREAN_LANG_PATH = path.join(CACHE_DIR, 'assets', 'minecraft', 'lang', 'ko_kr.json');
 // When packaged, __dirname points to app.asar contents. Files added via build.files are inside asar by default.
 // For reading hardcoded JSON at runtime, prefer resolved path within the asar; when unpacked dev, use __dirname.
 const APP_ROOT = path.dirname(__dirname);
@@ -36,10 +41,11 @@ const testBlockVariants = ['start', 'log', 'fail', 'accept'].map(mode => `test_b
 const lightVariants = Array.from({ length: 16 }, (_, index) => `light[level=${15 - index}]`);
 
 type ConstantPoolEntry = [number, string | number, number?] | undefined;
-type CreativeTab = { name?: string; items: string[] };
+type CreativeTab = { name?: string; icon?: string; items: string[] };
 type RegistryList = {
   items: string[];
   blocks: string[];
+  tabs?: CreativeTab[];
 };
 
 const registryNameOverrides: Record<string, string> = {
@@ -172,6 +178,15 @@ async function pathExists(filePath: string): Promise<boolean> {
   return fs.access(filePath).then(() => true, () => false);
 }
 
+async function downloadKoreanLang(): Promise<void> {
+  const response = await fetch(koreanLangUrl);
+  if (!response.ok) throw new Error(`ko_kr.json download failed (${response.status})`);
+  const data = Buffer.from(await response.arrayBuffer());
+  if (createHash('sha1').update(data).digest('hex') !== koreanLangUrl.slice(-40)) throw new Error('ko_kr.json checksum mismatch.');
+  await fs.mkdir(path.dirname(KOREAN_LANG_PATH), { recursive: true });
+  await fs.writeFile(KOREAN_LANG_PATH, data);
+}
+
 function weatheringCopperNames(name: string, methods: string[], hasItem: (name: string) => boolean): string[] {
   const prefixes = methods.includes('unaffected')
     ? [methods.includes('waxed') ? 'waxed_' : '']
@@ -180,7 +195,10 @@ function weatheringCopperNames(name: string, methods: string[], hasItem: (name: 
       : methods.includes('weathering')
         ? ['', 'exposed_', 'weathered_', 'oxidized_']
         : ['', 'exposed_', 'weathered_', 'oxidized_', 'waxed_', 'waxed_exposed_', 'waxed_weathered_', 'waxed_oxidized_'];
-  return prefixes.map(prefix => `${prefix}${name}`).filter(hasItem);
+  // Weathered copper blocks drop the suffix: exposed_copper, not exposed_copper_block.
+  return prefixes.map(prefix => `${prefix}${name}`)
+    .map(item => hasItem(item) ? item : item.replace(/(exposed|weathered|oxidized)_copper_block$/, '$1_copper'))
+    .filter(hasItem);
 }
 
 if (process.env.NODE_ENV === 'development') {
@@ -329,20 +347,24 @@ function extractCreativeItems(classBytes: Uint8Array, hasItem = (_name: string) 
   u2();
   const interfaceCount = u2();
   offset += interfaceCount * 2;
+  // Each tab has a ResourceKey field, declared in tab order.
+  const tabKeys: string[] = [];
   for (let i = 0, count = u2(); i < count; i++) {
-    offset += 6;
+    u2();
+    const fieldName = utf8(u2());
+    if (utf8(u2()) === 'Lnet/minecraft/resources/ResourceKey;' && fieldName) tabKeys.push(fieldName.toLowerCase());
     skipAttributes();
   }
 
-  const tabs: CreativeTab[] = [];
-  const fallbackTabs: CreativeTab[] = [];
+  let tabs: CreativeTab[] = [];
+  const lambdas: { index: number; isIcon: boolean; icon?: string; items: string[] }[] = [];
   const allBlocks = new Set<string>();
   const coloredItems = new Set<string>();
   const copperFamilies: string[] = [];
   for (let i = 0, count = u2(); i < count; i++) {
     u2();
     const methodName = utf8(u2());
-    u2();
+    const methodDescriptor = utf8(u2());
     let code: Uint8Array | null = null;
     for (let j = 0, attributeCount = u2(); j < attributeCount; j++) {
       const attributeName = utf8(u2());
@@ -361,11 +383,18 @@ function extractCreativeItems(classBytes: Uint8Array, hasItem = (_name: string) 
 
     const ordered: string[] = [];
     const seen = new Set<string>();
+    let firstRef: string | undefined;
     for (let cursor = 0; cursor < code.length - 2; cursor++) {
       if (code[cursor] !== 0xb2) continue;
       const ref = field((code[cursor + 1] << 8) | code[cursor + 2]);
       if (!ref?.name) continue;
       const name = registryName(ref.name);
+      if (!firstRef && (ref.owner === 'net/minecraft/world/item/Items' || ref.owner === 'net/minecraft/world/level/block/Blocks')) {
+        // A color collection icon picks its color with the next call, e.g. WOOL.cyan().
+        const color = ref.descriptor?.endsWith('/ColorCollection;') && code[cursor + 3] === 0xb6
+          ? memberMethodName((code[cursor + 4] << 8) | code[cursor + 5])?.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`) : undefined;
+        firstRef = color ? `${color}_${name}` : name;
+      }
       if (ref.owner === 'net/minecraft/world/item/Items') {
         const isColorCollection = ref.descriptor?.endsWith('/ColorCollection;');
         const isWeatheringCopperCollection = ref.descriptor?.endsWith('/WeatheringCopperCollection;');
@@ -393,20 +422,27 @@ function extractCreativeItems(classBytes: Uint8Array, hasItem = (_name: string) 
         allBlocks.add(name);
       }
     }
-    if (ordered.length === 0) continue;
-    if (/^generate.+Tab$/.test(methodName)) {
+    const lambdaIndex = /^lambda\$bootstrap\$(\d+)$/.exec(methodName ?? '')?.[1];
+    if (lambdaIndex) {
+      lambdas.push({ index: Number(lambdaIndex), isIcon: methodDescriptor === '()Lnet/minecraft/world/item/ItemStack;', icon: firstRef, items: ordered });
+    } else if (ordered.length && /^generate.+Tab$/.test(methodName ?? '')) {
       tabs.push({
-        name: methodName.slice(8, -3).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase(),
+        name: methodName!.slice(8, -3).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase(),
         items: ordered
       });
-    } else if (/^lambda\$bootstrap\$\d+$/.test(methodName)) {
-      fallbackTabs.push({ name: methodName, items: ordered });
     }
   }
 
   if (tabs.length === 0) {
-    fallbackTabs.sort((a, b) => Number(a.name.match(/\d+$/)?.[0]) - Number(b.name.match(/\d+$/)?.[0]));
-    tabs.push(...fallbackTabs.map(tab => ({ items: tab.items })));
+    // Tabs are built in lambdas: each tab's icon lambda, then its item lambdas, numbered in tab order.
+    lambdas.sort((a, b) => a.index - b.index);
+    for (const lambda of lambdas) {
+      if (lambda.isIcon) tabs.push({ name: tabKeys[tabs.length], icon: lambda.icon, items: [] });
+      else tabs[tabs.length - 1]?.items.push(...lambda.items);
+    }
+    if (tabs.length !== tabKeys.length) tabs.forEach(tab => { delete tab.name; });
+    // Hotbar, search and inventory list no items of their own.
+    tabs = tabs.filter(tab => tab.items.length).map(tab => ({ ...tab, items: [...new Set(tab.items)] }));
   }
   const buildingBlocks = tabs.find(tab => tab.name === 'building_blocks') ?? tabs.find(tab => tab.items.includes('netherite_block'));
   if (buildingBlocks && copperFamilies.length) {
@@ -575,6 +611,14 @@ function createWindow() {
       }
       const content = await fs.readFile(fullPath);
       return { success: true, content };
+    } catch (error) {
+      return { success: false, error: errorMessage(error) };
+    }
+  });
+
+  ipcMain.handle('get-minecraft-sound-asset', async (_event, name: unknown) => {
+    try {
+      return { success: true, content: await readMinecraftSoundAsset(CACHE_DIR, name) };
     } catch (error) {
       return { success: false, error: errorMessage(error) };
     }
@@ -871,7 +915,10 @@ function createWindow() {
       ]);
       const hasAssets = hasAssetsMarker && hasFontAssets && requiredAssetsReady;
       if (!hasAssets || !hasRegistry) event.sender.send('assets-progress', '팽치가 모장에서 뛰어오는중');
-      const [, serverClasses] = await Promise.all([
+      const [, , serverClasses] = await Promise.all([
+        // Korean names only feed block/item search, so a failed download must not block startup.
+        pathExists(KOREAN_LANG_PATH).then(exists => exists ? null : downloadKoreanLang())
+          .catch(error => console.error('Korean item names unavailable:', error)),
         hasAssets ? null : downloadMinecraftFiles(clientUrl, name => requiredPrefixes.some(prefix => name.startsWith(prefix)))
           .then(async files => {
             event.sender.send('assets-progress', '팽치가 블럭을 쌓는중');
@@ -919,7 +966,8 @@ function createWindow() {
         const blocks = [...new Set([...blockRegistry, ...creativeItems.blocks])].sort(bySearchOrder);
         const registry: RegistryList = {
           items,
-          blocks
+          blocks,
+          tabs: creativeItems.tabs
         };
         await includeHardcodedRegistryItems(registry);
         // Registry order determines atlas cells; rebuild atlases with the corrected lists.
@@ -936,7 +984,7 @@ function createWindow() {
         const registry = JSON.parse(cachedRegistry) as RegistryList;
         if (!Array.isArray(registry.items) || !Array.isArray(registry.blocks)) throw new Error('Cached registry is invalid.');
         await includeHardcodedRegistryItems(registry);
-        const normalizedRegistry = JSON.stringify({ registry: registryCacheId, items: registry.items, blocks: registry.blocks });
+        const normalizedRegistry = JSON.stringify({ registry: registryCacheId, items: registry.items, blocks: registry.blocks, tabs: registry.tabs });
         if (normalizedRegistry !== cachedRegistry) await fs.writeFile(registryPath, normalizedRegistry);
       }
       const totalTime = Date.now() - startTime;

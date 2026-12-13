@@ -1,11 +1,13 @@
 import { Box3, Matrix4, Quaternion, Vector3, type Group } from 'three/webgpu';
-import { activeAnimation, animationClips, animationTimelineEnd, minecraftTransformParts, sampleTrack, ticksPerSecond, transformMatrix, type AnimationTransform } from '../animation-data';
+import { activeAnimation, animationClips, animationTimelineEnd, minecraftTransformParts, sampleTrack, ticksPerSecond, transformMatrix, type AnimationClip, type AnimationTransform } from '../animation-data';
 import type { DisplayTransformParts } from '../display-transformation';
 import { animationProjectData, animationSession, previewAnimation, selectAnimationClip, setAnimationEnabled } from '../animation-state';
 import { flushProjectEdits } from '../../save/pending-edits';
 import { generateSummonCommands, summonPassengerEntities, type Compound } from '../../export/summon-command';
 import { quoteSnbt, snbtNumber, SnbtLiteral, stringifySnbt, type SnbtValue } from '../../export/snbt';
 import { yieldPreview } from '../yield-preview';
+import { animationParticleCommands } from '../animation-particles';
+import { animationSoundCommands } from '../animation-sounds';
 
 /**
  * What one passenger receives at one game tick.
@@ -14,7 +16,14 @@ import { yieldPreview } from '../yield-preview';
  */
 export type BakedEntry = { m?: Compound; s?: Compound; d?: Compound; it?: string; k?: string; f?: Compound };
 /** frames[game tick]: passenger index → entry. loopDelay is in game ticks. */
-export type BakedClip = { name: string; loopMode: 'once' | 'hold' | 'loop'; loopDelay: number; frames: Map<number, BakedEntry>[] };
+/** commands: game tick → /particle and /playsound commands run at the root. */
+export type BakedClip = { name: string; loopMode: 'once' | 'hold' | 'loop'; loopDelay: number; frames: Map<number, BakedEntry>[]; commands?: Map<number, string[]> };
+
+function clipCommands(clip: AnimationClip): Map<number, string[]> {
+    const commands = animationParticleCommands(clip);
+    for (const [tick, lines] of animationSoundCommands(clip)) commands.set(tick, [...commands.get(tick) ?? [], ...lines]);
+    return commands;
+}
 /** parts: the passenger indices that have entries, ascending. passengers: how many the root carries. */
 export type BakedAnimation = { clips: BakedClip[]; parts: number[]; passengers?: number };
 
@@ -32,8 +41,10 @@ const tolerance = 0.002;
  * It only applies with merge; without it every moving tick is sent anyway.
  * poseError: with merge, all parts update at the same ticks, chosen as far apart as keeps every display's corners within this many
  * blocks of its sampled pose; a part staying that close is not written. 0 or unset keeps each part's own merged steps.
+ * independent: with merge and no poseError, a part restarts only where its own motion changes, not wherever any part does.
+ * Far fewer writes, but parts on longer moves can run ahead of restarted ones while the server lags.
  */
-export type BakeQuality = { merge: boolean; preroll: boolean; quantize: number; poseError?: number };
+export type BakeQuality = { merge: boolean; preroll: boolean; quantize: number; poseError?: number; independent?: boolean };
 export const bakeQualities = {
     performance: { merge: true, preroll: false, quantize: 2 },
     balanced: { merge: true, preroll: true, quantize: 1 },
@@ -478,7 +489,7 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
         await flushProjectEdits();
     }
     const clips = animationClips(data).map((clip, index): BakedClip => ({ name: clip.name ?? '기본', loopMode: clip.loopMode ?? 'hold',
-        loopDelay: Math.round((clip.loopDelay ?? 0) * ticksPerSecond / (clip.tickRate ?? ticksPerSecond)),
+        loopDelay: Math.round((clip.loopDelay ?? 0) * ticksPerSecond / (clip.tickRate ?? ticksPerSecond)), commands: clipCommands(clip),
         frames: Array.from({ length: sampled[index].ticks[sampled[index].ticks.length - 1] + 1 }, () => new Map()) }));
     const animated: { part: number; dirtyKeys: string[]; swaps: boolean }[] = [];
     for (let part = 0; part < (count ?? 0); part++) {
@@ -498,7 +509,8 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
     }
     if (!animated.length) throw new Error('애니메이션에서 움직이는 디스플레이가 없습니다.');
     // The client starts an interpolation on its first tick after the packet, which drifts against server ticks.
-    // Parts restarting in different ticks drift apart, so every part restarts wherever any part does, until no part adds a tick.
+    // Parts restarting in different ticks drift apart, so every part restarts wherever any part does, until no part adds a tick
+    // (unless quality.independent).
     for (const [index, clip] of sampled.entries()) {
         const { parts, ticks } = quantizeSamples(clip.parts, clip.ticks, quality.quantize);
         const sampleIndex = new Map(ticks.map((tick, position) => [tick, position])), breaks = new Set<number>(), added: number[] = [];
@@ -525,7 +537,7 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
                     await pause();
                 } else last.seen = added.length;
             }
-            for (const { entries } of baked) for (const tick of entries.keys()) {
+            if (!quality.independent) for (const { entries } of baked) for (const tick of entries.keys()) {
                 const start = sampleIndex.get(tick)!;
                 if (!breaks.has(start)) { breaks.add(start); added.push(start); }
             }

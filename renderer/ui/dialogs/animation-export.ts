@@ -4,7 +4,7 @@ import { animationProjectData } from '../../animation/animation-state';
 import { exportAnimationDatapack } from '../../animation/export/animation-export';
 import { bakeQualities, type BakeQuality } from '../../animation/export/animation-bake';
 import { animationNamespace, clipFunctionNames } from '../../animation/export/animation-datapack';
-import { openWithAnimation, closeWithAnimation } from '../common/ui-open-close.js';
+import { openWithAnimation, closeWithAnimation, closeOnBackdropClick } from '../common/ui-open-close.js';
 
 // Slider stops; custom keeps whatever the three options below are set to.
 const presets: (BakeQuality | undefined)[] = [undefined, bakeQualities.performance, bakeQualities.balanced, bakeQualities.quality];
@@ -36,6 +36,7 @@ dialog.innerHTML = `
         </div>
       </div>
       <div class="settings-row" title="이전 프레임과 같은 움직임(같은 직선 경로)이 이어지는 프레임은 내보내지 않습니다"><span id="animation-export-merge-label">같은 움직임 합치기</span><input id="animation-export-merge" type="checkbox" aria-labelledby="animation-export-merge-label"></div>
+      <div class="settings-row" title="움직임이 바뀌는 틱에 그 파츠만 다시 보냅니다. 다른 파츠 때문에 모든 파츠를 같이 다시 보내지 않아 NBT 쓰기와 MSPT가 크게 줄지만, 서버가 느릴 때 파츠끼리 어긋날 수 있습니다. (같은 움직임 합치기가 켜져 있고 공유 틱 오차가 0일 때만)"><span id="animation-export-independent-label">파츠별 따로 갱신</span><input id="animation-export-independent" type="checkbox" aria-labelledby="animation-export-independent-label"></div>
       <label class="settings-row" title="이 틱 간격으로만 자세를 보내고, 보간 시간을 그 간격에 맞춰 사이를 잇습니다. 1이면 매 틱입니다. 모델·엔티티 교체는 정확한 틱에 유지됩니다."><span>양자화 (틱)</span><input id="animation-export-quantize" type="number" min="1" step="1" value="1"></label>
       <label class="settings-row" title="모든 파츠의 갱신 틱을 함께 골라 NBT 쓰기를 줄이고, 파츠 모서리가 원래 자세에서 이 거리(블록)까지만 벗어나게 합니다. 0이면 끕니다. 옆의 픽셀은 1080p 화면, 시야 70 기준이며 거리가 두 배면 절반이 됩니다. (같은 움직임 합치기가 켜져 있을 때만)"><span>공유 틱 오차 (블록)</span><span class="animation-export-error"><input id="animation-export-pose-error" type="number" min="0" step="0.001" value="0"><output id="animation-export-pose-pixels"></output></span></label>
       <div class="settings-row" title="멈춰 있던 파츠가 움직이기 1틱 전에 자세를 다시 보냅니다 (같은 움직임 합치기가 켜져 있을 때만)"><span id="animation-export-preroll-label">이동 1틱 전 보정</span><input id="animation-export-preroll" type="checkbox" aria-labelledby="animation-export-preroll-label"></div>
@@ -56,6 +57,7 @@ const formatButtons = [...dialog.querySelectorAll<HTMLButtonElement>('[data-fold
 const range = dialog.querySelector<HTMLInputElement>('#animation-export-quality')!;
 const stops = [...dialog.querySelectorAll<HTMLButtonElement>('[data-stop]')];
 const merge = dialog.querySelector<HTMLInputElement>('#animation-export-merge')!;
+const independent = dialog.querySelector<HTMLInputElement>('#animation-export-independent')!;
 const quantize = dialog.querySelector<HTMLInputElement>('#animation-export-quantize')!;
 const poseError = dialog.querySelector<HTMLInputElement>('#animation-export-pose-error')!;
 const posePixels = dialog.querySelector<HTMLOutputElement>('#animation-export-pose-pixels')!;
@@ -66,7 +68,7 @@ let closing = false;
 
 // Export options and the last saved path are saved with the project; localStorage holds the defaults for projects without them.
 const storageKey = 'pdeAnimationExport';
-type StoredOptions = { folder?: boolean; quality?: string; merge?: boolean; quantize?: string; poseError?: string; preroll?: boolean; expandRoot?: boolean; path?: string; directory?: string };
+type StoredOptions = { folder?: boolean; quality?: string; merge?: boolean; independent?: boolean; quantize?: string; poseError?: string; preroll?: boolean; expandRoot?: boolean; path?: string; directory?: string };
 let stored: StoredOptions = {};
 try { stored = JSON.parse(localStorage.getItem(storageKey) ?? '{}') ?? {}; } catch { /* unreadable: defaults */ }
 
@@ -82,7 +84,7 @@ const press = (group: HTMLButtonElement[], button: HTMLButtonElement | undefined
 
 function storeOptions(path = stored.path): void {
   stored = { folder: pressed(formatButtons[1]), directory: directoryInput.value.trim(), quality: range.value,
-    merge: merge.checked, quantize: quantize.value, poseError: poseError.value, preroll: preroll.checked, expandRoot: expandRoot.checked, path };
+    merge: merge.checked, independent: independent.checked, quantize: quantize.value, poseError: poseError.value, preroll: preroll.checked, expandRoot: expandRoot.checked, path };
   localStorage.setItem(storageKey, JSON.stringify(stored));
   const details = projectDetails();
   if (details) details.animationExport = { ...stored };
@@ -92,13 +94,14 @@ function showQuality(): void {
   const preset = presets[Number(range.value)];
   if (preset) {
     merge.checked = preset.merge;
+    independent.checked = preset.independent === true;
     preroll.checked = preset.preroll;
     quantize.value = String(preset.quantize);
     poseError.value = String(preset.poseError ?? 0);
   }
-  // Preroll and the shared ticks only apply to merged motion.
-  if (!merge.checked) preroll.checked = false;
-  preroll.disabled = poseError.disabled = !merge.checked;
+  // Preroll, independent restarts and the shared ticks only apply to merged motion.
+  if (!merge.checked) preroll.checked = independent.checked = false;
+  preroll.disabled = independent.disabled = poseError.disabled = !merge.checked;
   const blocks = Number(poseError.value);
   posePixels.value = !validError(poseError.value) ? '' : poseError.disabled || !blocks ? '꺼짐' : `3블록에서 최대 ${Number((blocks * pixelsPerBlock).toPrecision(2))}px`;
   stops.forEach((stop, index) => stop.setAttribute('aria-pressed', String(index === Number(range.value))));
@@ -119,7 +122,7 @@ stops.forEach((stop, index) => stop.onclick = () => {
   showQuality();
 });
 // Changing an option by hand leaves the presets.
-for (const input of [merge, quantize, poseError, preroll]) input.addEventListener('input', () => {
+for (const input of [merge, independent, quantize, poseError, preroll]) input.addEventListener('input', () => {
   range.value = '0';
   showQuality();
 });
@@ -137,6 +140,7 @@ function applyOptions(options: StoredOptions): void {
   range.value = stops.some(stop => stop.dataset.stop === options.quality) ? options.quality! : '2';
   // Only the custom stop keeps these; a preset overwrites them in showQuality.
   merge.checked = options.merge === true;
+  independent.checked = options.independent === true;
   preroll.checked = options.preroll === true;
   // Older versions stored an error limit such as 0.01 here.
   quantize.value = typeof options.quantize === 'string' && validTicks(options.quantize) ? options.quantize : '1';
@@ -161,11 +165,7 @@ dialog.addEventListener('cancel', event => {
   event.preventDefault();
   closeAnimationExport();
 });
-dialog.addEventListener('click', event => {
-  if (event.target !== dialog) return;
-  const bounds = dialog.getBoundingClientRect();
-  if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) closeAnimationExport();
-});
+closeOnBackdropClick(dialog, closeAnimationExport);
 dialog.addEventListener('keydown', event => {
   // Prevent native Esc closing before the animation, including noncancelable dialog cancel events.
   if (event.key === 'Escape') {
@@ -191,7 +191,7 @@ save.onclick = async () => {
   status.textContent = '애니메이션을 굽는 중…';
   try {
     const path = await exportAnimationDatapack(root, { name: exportName(), folder: pressed(formatButtons[1]), directory: directoryInput.value.trim(),
-      quality: { merge: merge.checked, preroll: preroll.checked, quantize: Number(quantize.value), poseError: Number(poseError.value) }, expandRoot: expandRoot.checked, lastPath: stored.path }, current.signal);
+      quality: { merge: merge.checked, independent: independent.checked, preroll: preroll.checked, quantize: Number(quantize.value), poseError: Number(poseError.value) }, expandRoot: expandRoot.checked, lastPath: stored.path }, current.signal);
     if (path) storeOptions(path);
     if (!current.signal.aborted) status.textContent = path ? `저장했습니다: ${path}` : '';
   } catch (error) {

@@ -53,6 +53,7 @@ export const shortcutDefinitions = [
   { id: 'animationPreviousKey', category: '애니메이션', label: '이전 키프레임', defaults: ['Ctrl+ArrowLeft'] },
   { id: 'animationNextKey', category: '애니메이션', label: '다음 키프레임', defaults: ['Ctrl+ArrowRight'] },
   { id: 'animationCameraKey', category: '애니메이션', label: '현재 시점으로 카메라 키 추가', defaults: ['Shift+C'] },
+  { id: 'animationPasteMirrored', category: '애니메이션', label: '키프레임 좌우 반전 붙여넣기', defaults: ['Ctrl+Shift+V'] },
 ] as const;
 
 export type ShortcutId = typeof shortcutDefinitions[number]['id'];

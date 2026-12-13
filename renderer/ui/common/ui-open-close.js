@@ -73,3 +73,21 @@ export function closeWithAnimation(element) {
         }, 300); // 애니메이션 시간과 동일하게 설정
     });
 }
+
+/**
+ * 백드롭 클릭 시 닫습니다. 누르기도 백드롭에서 시작했을 때만 닫아, 텍스트를 창 밖으로 드래그 선택해도 닫히지 않습니다.
+ * @param {HTMLElement} backdrop - 오버레이 엘리먼트 또는 모달 <dialog>
+ * @param {(event: MouseEvent) => void} close
+ */
+export function closeOnBackdropClick(backdrop, close) {
+    const onBackdrop = (event) => {
+        if (event.target !== backdrop) return false;
+        if (!(backdrop instanceof HTMLDialogElement)) return true;
+        // A modal dialog's own padding also targets the dialog, so only the area outside its box counts.
+        const r = backdrop.getBoundingClientRect();
+        return event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom;
+    };
+    let pressed = false;
+    backdrop.addEventListener('pointerdown', event => { pressed = onBackdrop(event); });
+    backdrop.addEventListener('click', event => { if (pressed && onBackdrop(event)) close(event); });
+}

@@ -2,7 +2,7 @@ import { generateSummonCommands, generateSummonCommandsAsync, summonCommandLimit
 import { loadedObjectGroup } from '../../load-project/display/display-instancing';
 import { getPlayerHeadTexture } from '../../load-project/display/player-head-atlas';
 import { matchesShortcut } from '../../controls/input/shortcuts';
-import { openWithAnimation, closeWithAnimation } from '../common/ui-open-close.js';
+import { openWithAnimation, closeWithAnimation, closeOnBackdropClick } from '../common/ui-open-close.js';
 import { animationSession } from '../../animation/animation-state';
 import { openAnimationExport } from './animation-export';
 import { rigJointPreviewMatrices } from '../../rig/rig-joint-preview';
@@ -88,11 +88,7 @@ dialog.addEventListener('cancel', event => {
   event.preventDefault();
   closeSummonCommand();
 });
-dialog.addEventListener('click', event => {
-  if (event.target !== dialog) return;
-  const bounds = dialog.getBoundingClientRect();
-  if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) closeSummonCommand();
-});
+closeOnBackdropClick(dialog, closeSummonCommand);
 dialog.addEventListener('keydown', event => {
   // Prevent native Esc closing before the animation, including noncancelable dialog cancel events.
   if (event.key === 'Escape') {

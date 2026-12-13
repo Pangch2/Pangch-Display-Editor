@@ -2,13 +2,14 @@ import { loadedObjectGroup as root } from '../load-project/display/display-insta
 import { animationData, animationProjectData, animationSession, createAnimationClip, deleteAnimationClip, moveAnimationClip, placeAnimationLayer, selectAnimationClip } from '../animation/animation-state';
 import { exportAnimationFile, importAnimationFile } from '../animation/animation-retarget';
 import { initAnimationIkControls } from './animation-ik-controls';
+import { initDraggablePopup } from './common/draggable-popup';
 import { animationClips, animationEndTick, animationLayers, layerRanges, setLayerRanges, type AnimationLayerRange, type AnimationLayerTiming } from '../animation/animation-data';
 
 export function initAnimationClipControls(selection: () => Set<string>, edit: (action: () => void) => void, select: (id: string) => void) {
     const element = document.createElement('div');
     element.className = 'animation-clip-controls';
     element.innerHTML = `<label>동작 <select id="animation-clip" class="pde-input" aria-label="애니메이션 클립"></select></label>
-        <details class="animation-settings"><summary title="동작 이름·추가·복제·삭제 및 재생 설정">설정</summary><div class="animation-settings-body" tabindex="-1">
+        <details class="animation-settings"><summary data-icon="&#xE245;" title="동작 이름·추가·복제·삭제 및 재생 설정">설정</summary><div class="animation-settings-body" tabindex="-1"><div class="animation-popup-handle" title="드래그하여 창 이동">동작 설정</div>
             <section class="animation-settings-section" aria-label="동작 관리"><strong>동작</strong>
             <label>이름 <input id="animation-clip-name" class="pde-input" aria-label="애니메이션 이름" maxlength="120" placeholder="애니메이션 이름"></label>
             <div id="animation-clip-list"></div>
@@ -42,6 +43,8 @@ export function initAnimationClipControls(selection: () => Set<string>, edit: (a
     const name = element.querySelector<HTMLInputElement>('#animation-clip-name')!;
     const layers = element.querySelector<HTMLElement>('#animation-layers')!;
     const settings = element.querySelector<HTMLDetailsElement>('.animation-settings')!;
+    const settingsBody = settings.querySelector<HTMLElement>('.animation-settings-body')!;
+    initDraggablePopup(settings, settingsBody, settingsBody.querySelector<HTMLElement>('.animation-popup-handle')!, 'pdeAnimationPopup-settings');
     const closeSettings = () => { settings.open = false; };
     window.addEventListener('pde:camera-changed', closeSettings);
     window.addEventListener('blur', closeSettings);

@@ -1,5 +1,5 @@
-import { closeWithAnimation, openWithAnimation } from '../common/ui-open-close.js';
-import { getBlockIconName, getItemIconAtlas, type ItemIconAtlas } from './item-icon-atlas';
+import { closeOnBackdropClick, closeWithAnimation, openWithAnimation } from '../common/ui-open-close.js';
+import { getBlockIconName, getItemIconAtlas, type CreativeTab, type ItemIconAtlas } from './item-icon-atlas';
 import { currentSelection } from '../../controls/selection/select';
 import { addDisplayObject, addTextDisplay, loadedObjectGroup, replaceDisplayObjects } from '../../load-project/display/mesh-builder';
 import { getCompatibleBlockProperties } from '../../load-project/pbde/pbde-assets';
@@ -17,6 +17,7 @@ overlay.className = 'block-item-search';
 overlay.hidden = true;
 overlay.innerHTML = `
   <section class="block-item-search-window">
+    <nav class="block-item-search-tabs" aria-label="크리에이티브 탭" hidden></nav>
     <header>
       <span></span>
       <input type="search" aria-label="검색" placeholder="검색">
@@ -31,6 +32,13 @@ const title = overlay.querySelector('span')!;
 const searchInput = overlay.querySelector('input')!;
 const grid = overlay.querySelector<HTMLElement>('.block-item-search-grid')!;
 const searchWindow = overlay.querySelector<HTMLElement>('.block-item-search-window')!;
+const tabBar = overlay.querySelector<HTMLElement>('.block-item-search-tabs')!;
+const content = overlay.querySelector<HTMLElement>('.block-item-search-content')!;
+const tabLabels: Record<string, string> = {
+  building_blocks: '건축 블록', colored_blocks: '색깔 블록', natural_blocks: '자연 블록', functional_blocks: '기능 블록',
+  redstone_blocks: '레드스톤 블록', tools_and_utilities: '도구 및 유용한 물건', combat: '전투', food_and_drinks: '음식 및 음료',
+  ingredients: '재료', spawn_eggs: '생성 알', op_blocks: '관리자 유틸리티'
+};
 const tileSize = 72;
 const gap = 3;
 const canvasWidth = 9 * (tileSize + gap) - gap;
@@ -41,9 +49,12 @@ let source: ItemIconAtlas['itemImage'];
 let icons: ItemIconAtlas['itemIcons'];
 let names: string[] = [];
 let visibleNames: string[] = [];
+let tabNames: string[][] = [];
+let activeTab = -1; // -1: every name
 let activeAtlasName: AtlasName = 'block-atlas.png';
 let applying = false;
 let loadId = 0;
+let koreanNames: Record<string, string> | undefined;
 
 function getSelectedUuids(): string[] {
   const refs = loadedObjectGroup.userData.objectUuidToInstance as Map<string, unknown> | undefined;
@@ -56,9 +67,20 @@ function getHoveredName(names: string[], x: number, y: number): string {
   return names[Math.floor(y / cellSize) * 9 + Math.floor(x / cellSize)] ?? '';
 }
 
+async function loadKoreanNames(): Promise<void> {
+  const result = await window.ipcApi.getAssetContent('assets/minecraft/lang/ko_kr.json');
+  if (result.success) koreanNames = JSON.parse(new TextDecoder().decode(result.content as Uint8Array));
+}
+
+function koreanName(name: string): string {
+  const base = name.replace(/\[.*$/, '');
+  return koreanNames?.[`block.minecraft.${base}`] ?? koreanNames?.[`item.minecraft.${base}`] ?? '';
+}
+
 function filterNames(names: string[], query: string): string[] {
   const normalizedQuery = query.trim().toLowerCase().replace(/ /g, '_');
-  return normalizedQuery ? names.filter(name => name.toLowerCase().includes(normalizedQuery)) : names;
+  return normalizedQuery ? names.filter(name => name.toLowerCase().includes(normalizedQuery)
+    || koreanName(name).replace(/ /g, '_').includes(normalizedQuery)) : names;
 }
 
 function parseNameProperties(name: string): { baseName: string; properties: Record<string, string> } {
@@ -120,8 +142,59 @@ async function applyIcon(name: string, isItemDisplay = activeAtlasName === 'item
   }
 }
 
+function selectTab(index: number): void {
+  activeTab = index;
+  tabBar.querySelectorAll<HTMLButtonElement>('button').forEach(button =>
+    button.setAttribute('aria-pressed', String(Number(button.dataset.tab) === index)));
+  content.scrollTop = 0;
+  renderIcons();
+}
+
+function tabButton(atlas: ItemIconAtlas, index: number, label: string, iconNames: string[]): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.dataset.tab = String(index);
+  button.title = button.ariaLabel = label;
+  // Tab icons are item stacks, as in Minecraft, so they come from the item atlas in both windows.
+  const icon = iconNames.map(name => atlas.itemIcons.get(name)).find(Boolean);
+  if (icon) {
+    const iconCanvas = document.createElement('canvas');
+    iconCanvas.width = iconCanvas.height = icon.size;
+    iconCanvas.getContext('2d')!.drawImage(atlas.itemImage, icon.x, icon.y, icon.size, icon.size, 0, 0, icon.size, icon.size);
+    button.append(iconCanvas);
+  }
+  button.addEventListener('click', () => {
+    searchInput.value = '';
+    selectTab(index);
+  });
+  return button;
+}
+
+/** Names of the open window in each tab, in the tab's order; a block name matches its tab item by its base name. */
+function namesByTab(tabs: CreativeTab[], windowNames: string[]): string[][] {
+  const byBase = new Map<string, string[]>();
+  for (const name of windowNames) {
+    const base = name.replace(/\[.*$/, '');
+    byBase.set(base, [...byBase.get(base) ?? [], name]);
+  }
+  return tabs.map(tab => tab.items.flatMap(item => byBase.get(item) ?? []));
+}
+
+function renderTabs(atlas: ItemIconAtlas): void {
+  tabBar.hidden = localStorage.getItem('pdeCreativeInventory') !== 'true';
+  tabNames = tabBar.hidden ? [] : namesByTab(atlas.tabs, names);
+  if (!tabNames[activeTab]?.length) activeTab = -1;
+  tabBar.replaceChildren(...tabBar.hidden ? [] : [
+    tabButton(atlas, -1, '전체', ['compass']),
+    ...atlas.tabs.flatMap((tab, index) => tabNames[index].length
+      ? [tabButton(atlas, index, tabLabels[tab.name ?? ''] ?? tab.name ?? `탭 ${index + 1}`, [tab.icon ?? '', ...tab.items])]
+      : [])
+  ]);
+  selectTab(activeTab);
+}
+
 function renderIcons(): void {
-  visibleNames = filterNames(names, searchInput.value);
+  visibleNames = filterNames(activeTab < 0 ? names : tabNames[activeTab], searchInput.value);
   if (!visibleNames.length) {
     canvas.width = canvas.height = 0;
     grid.textContent = '검색 결과 없음';
@@ -183,12 +256,12 @@ async function openSearch(name: AtlasName): Promise<void> {
   title.textContent = name === 'block-atlas.png' ? '블록' : '아이템';
   searchInput.focus();
   grid.textContent = '불러오는 중…';
-  const atlas = await getItemIconAtlas();
+  const [atlas] = await Promise.all([getItemIconAtlas(), koreanNames || loadKoreanNames()]);
   if (currentLoadId !== loadId) return;
   source = name === 'block-atlas.png' ? atlas.blockImage : atlas.itemImage;
   icons = name === 'block-atlas.png' ? atlas.blockIcons : atlas.itemIcons;
   names = [...icons.keys()];
-  renderIcons();
+  renderTabs(atlas);
 }
 
 canvas.addEventListener('pointermove', event => {
@@ -223,6 +296,10 @@ if (import.meta.env.DEV) {
   console.assert(
     nameWithProperties('oak_log[axis=y]', { axis: 'x' }) === 'oak_log[axis=x]',
     'Atlas property name construction failed.'
+  );
+  console.assert(
+    namesByTab([{ items: ['light', 'stone'] }, { items: ['apple'] }], ['stone', 'light[level=15]', 'dirt']).join('|') === 'light[level=15],stone|',
+    'Creative tab name filtering failed.'
   );
 }
 
@@ -281,14 +358,13 @@ document.addEventListener('keydown', event => {
     dimensionToggle.setAttribute('aria-expanded', 'false');
   }
 });
-searchInput.addEventListener('input', renderIcons);
-overlay.querySelector('button')!.addEventListener('click', closeSearch);
-// Close only when the press also started on the backdrop, so drag-selecting text out of the window doesn't close it.
-let pressedOnOverlay = false;
-overlay.addEventListener('pointerdown', event => { pressedOnOverlay = event.target === overlay; });
-overlay.addEventListener('click', event => {
-  if (pressedOnOverlay && event.target === overlay) closeSearch();
+searchInput.addEventListener('input', () => {
+  // As in Minecraft, typing searches every tab.
+  if (searchInput.value && activeTab >= 0) selectTab(-1);
+  else renderIcons();
 });
+overlay.querySelector('header button')!.addEventListener('click', closeSearch);
+closeOnBackdropClick(overlay, closeSearch);
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !overlay.hidden) closeSearch();
   if (event.repeat || (event.target instanceof HTMLElement && event.target.matches('input, textarea'))) return;

@@ -1,4 +1,4 @@
-import { openWithAnimation, closeWithAnimation } from '../../ui/common/ui-open-close.js';
+import { openWithAnimation, closeWithAnimation, closeOnBackdropClick } from '../../ui/common/ui-open-close.js';
 import { Group, Object3D } from 'three/webgpu';
 import { isObjectBatch, type ObjectBatch } from '../../scene-store/object-access';
 import { beginPbdeLoadGeneration, loadAndRenderPbde, loadedObjectGroup, notifyPlayerHeadAtlasesChanged, performSelection, updateGlobalBrightness } from '../display/mesh-builder';
@@ -644,11 +644,7 @@ function createDropModal(files?: File[]) {
     modalOverlay.appendChild(modalContent);
     document.body.appendChild(modalOverlay);
 
-    modalOverlay.addEventListener('click', (e) => {
-        if (e.target === modalOverlay) {
-            closeDropModal();
-        }
-    });
+    closeOnBackdropClick(modalOverlay, closeDropModal);
     const handleEscKey = (e: KeyboardEvent) => {
         if (e.key === 'Escape') {
             closeDropModal();

@@ -66,6 +66,7 @@ contextBridge.exposeInMainWorld('ipcApi', {
     }
     return ipcRenderer.invoke('get-asset-content', assetPath);
   },
+  getMinecraftSoundAsset: (name: string) => ipcRenderer.invoke('get-minecraft-sound-asset', name),
   saveIconAtlas: (name: AtlasName, data: Uint8Array) => ipcRenderer.invoke('save-icon-atlas', name, data),
   hasSpriteAtlas: (name: string) => ipcRenderer.invoke('has-sprite-atlas', name),
   saveSpriteAtlas: (name: string, data: Uint8Array, manifest: unknown) => ipcRenderer.invoke('save-sprite-atlas', name, data, manifest),

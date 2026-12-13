@@ -39,12 +39,14 @@ import { initContextMenu } from './ui/dialogs/context-menu';
 import './ui/scene-panel/scene-panel';
 import './ui/layout/panel-layout';
 import './ui/object-properties/object-properties';
-import './ui/animation-panel';
+import { canFlipAnimation, flipAnimationSelection } from './ui/animation-panel';
 import './ui/bone-panel';
 import { initRigView, updateRigView } from './rig/rig-view';
 import { beginRigJointPreview, endRigJointPreview } from './rig/rig-joint-preview';
 import { bindAnimationCamera, isAnimationCameraPreview, lockAnimationCameraControls, setAnimationCameraPreview } from './animation/animation-camera';
 import { addCameraDirection, updateCameraDirection } from './animation/camera-direction';
+import { initAnimationParticles, updateAnimationParticles } from './animation/animation-particles';
+import { updateSoundListener } from './sound/sound-engine';
 import { initHeadPainter, updateHeadPainter } from './ui/head-editor/head-painter';
 import { waitForWelcome } from './ui/dialogs/welcome';
 
@@ -532,6 +534,7 @@ async function initScene(): Promise<void> {
     scene = new Scene();
     scene.background = new Color(0x1F1F1F); // 어두운 회색 배경
     scene.add(loadedObjectGroup); // 로드된 객체 그룹을 씬에 추가
+    initAnimationParticles(scene);
     ensurePlayerHeadAtlas();
 
     // 2. 카메라(Camera)
@@ -582,8 +585,9 @@ async function initScene(): Promise<void> {
     initContextMenu({
         element: renderer.domElement,
         setCameraType,
-        hasSelection: () => gizmoModule?.hasSelection() ?? false,
-        flipSelected: axis => gizmoModule?.flipSelected(axis) ?? Promise.resolve(),
+        hasSelection: () => canFlipAnimation() || (gizmoModule?.hasSelection() ?? false),
+        // While animating, the flip mirrors keys or the pose instead of the model.
+        flipSelected: axis => flipAnimationSelection(axis) ? Promise.resolve() : gizmoModule?.flipSelected(axis) ?? Promise.resolve(),
         setMirrorModeling: enabled => gizmoModule?.setMirrorModeling(enabled)
     });
 
@@ -768,6 +772,8 @@ function animate(): void {
         }
         lockAnimationCameraControls(loadedObjectGroup);
         updateCameraDirection(loadedObjectGroup);
+        updateAnimationParticles(loadedObjectGroup, camera);
+        updateSoundListener(camera);
         const renderStartMs = performance.now();
         beginRigJointPreview(loadedObjectGroup);
         try { renderer.render(scene, camera); } finally { endRigJointPreview(); }

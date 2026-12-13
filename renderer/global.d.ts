@@ -51,6 +51,7 @@ declare interface IpcApi {
   getCursorClientPoint(): Promise<{ x: number; y: number }>;
   headTextures: import('./player-head-service/head-texture-types').HeadTextureApi;
   getAssetContent(path: string): Promise<AssetContentResult>;
+  getMinecraftSoundAsset(name: string): Promise<AssetContentResult>;
   saveIconAtlas(name: 'block-atlas.png' | 'item-atlas.png', data: Uint8Array): Promise<{ success: boolean; error?: string }>;
   hasSpriteAtlas(name: string): Promise<{ success: boolean; exists: boolean; error?: string }>;
   saveSpriteAtlas(name: string, data: Uint8Array, manifest: unknown): Promise<{ success: boolean; error?: string }>;

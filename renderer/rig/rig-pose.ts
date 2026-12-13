@@ -1,7 +1,7 @@
 import { Box3, Matrix4, Quaternion, Vector3, type Group } from 'three/webgpu';
 import { armContact, boxCorners, fitJointLayer, jointPrismEnd, type RigJointDisplay } from './rig-joint-fill';
 import type { AnimationPose } from '../animation/animation-state';
-import { rigGroupBones, rigJointBone, rigJointPartner, rigRestWorlds, type RigArmature, type RigData, type RigNull } from './rig-data';
+import { isNullIkOn, rigGroupBones, rigJointBone, rigJointPartner, rigPoseParent, rigRestWorlds, type RigArmature, type RigData, type RigNull } from './rig-data';
 
 /** Bones and nulls as animation pose nodes: their shown pose while the preview poses them, else their rest pose. */
 export function rigPoseNodes(root: Group): Array<[string, { type: 'bone' | 'null'; parent: string | null; matrix: number[] }]> {
@@ -10,8 +10,25 @@ export function rigPoseNodes(root: Group): Array<[string, { type: 'bone' | 'null
         const rest = rigRestWorlds(armature);
         return [...armature.bones.map(node => [node, 'bone'] as const), ...armature.nulls.map(node => [node, 'null'] as const)]
             .map(([node, type]): [string, { type: 'bone' | 'null'; parent: string | null; matrix: number[] }] =>
-                [node.id, { type, parent: node.parent, matrix: posed?.get(node.id) ?? rest.get(node.id)!.toArray() }]);
+                [node.id, { type, parent: rigPoseParent(armature, node), matrix: posed?.get(node.id) ?? rest.get(node.id)!.toArray() }]);
     }) ?? [];
+}
+
+/** An armature's bones and nulls at rest as pose nodes. */
+export function rigRestPose(armature: RigArmature, rest = rigRestWorlds(armature)): AnimationPose {
+    return new Map([...armature.bones.map(node => [node, 'bone'] as const), ...armature.nulls.map(node => [node, 'null'] as const)]
+        .map(([node, type]) => [node.id, { type, parent: rigPoseParent(armature, node), matrix: rest.get(node.id)!.toArray() }]));
+}
+
+export const hasNullIk = (armature: RigArmature): boolean => armature.nulls.some(point => isNullIkOn(point));
+
+/** Bones and nulls in root space with null IK solved on the rest pose (the edit-mode IK preview); the rest pose where nothing has IK. */
+export function rigIkWorlds(armature: RigArmature): Map<string, Matrix4> {
+    const rest = rigRestWorlds(armature);
+    if (!hasNullIk(armature)) return rest;
+    const pose = rigRestPose(armature, rest);
+    applyRigPose(pose, { armatures: [{ ...armature, weights: {} }] });
+    return new Map([...pose].map(([id, node]) => [id, new Matrix4().fromArray(node.matrix)]));
 }
 
 /** True when bound displays follow bones, so the preview must write every display rather than whole batches. */
@@ -64,14 +81,37 @@ export function fabrik(points: Vector3[], goal: Vector3, pole?: Vector3, passes 
     }
 }
 
-function solveNullIk(pose: AnimationPose, children: Map<string, string[]>, point: RigNull): void {
+/** An IK null's chain, source first, when its target bone sits under its source bone. */
+function nullIkChain(pose: AnimationPose, point: RigNull): string[] | undefined {
     const chain: string[] = [];
     for (let id: string | null | undefined = point.ikTarget; id; id = pose.get(id)?.parent) {
         chain.unshift(id);
         if (id === point.ikSource) break;
     }
-    const goal = position(pose, point.id);
-    if (chain[0] !== point.ikSource || chain.length < 2 || !goal) return;
+    return chain[0] === point.ikSource && chain.length >= 2 ? chain : undefined;
+}
+
+/**
+ * Where an IK null and its pole go so that solving the chain keeps its pose in `pose` (solved without that IK): the null on the end bone's
+ * joint, the pole half the chain's length out from the middle joint on the side it bends to (as addRigIk places it); a straight chain keeps its pole.
+ */
+export function rigIkSyncPositions(pose: AnimationPose, point: RigNull): Map<string, Vector3> {
+    const chain = nullIkChain(pose, point), places = new Map<string, Vector3>();
+    if (!chain) return places;
+    const points = chain.map(id => position(pose, id)!), start = points[0], end = points[points.length - 1];
+    places.set(point.id, end);
+    // shortcut: one pole bends every middle joint alike, so a chain of three or more bones keeps only its middle joint exactly; key the bones if that matters.
+    const middle = points[Math.floor(points.length / 2)], side = middle.clone().sub(start).projectOnPlane(end.clone().sub(start));
+    if (point.ikPole && points.length > 2 && side.lengthSq() > 1e-12) {
+        const length = points.slice(1).reduce((sum, at, index) => sum + at.distanceTo(points[index]), 0);
+        places.set(point.ikPole, middle.clone().addScaledVector(side.normalize(), length / 2));
+    }
+    return places;
+}
+
+function solveNullIk(pose: AnimationPose, children: Map<string, string[]>, point: RigNull): void {
+    const chain = nullIkChain(pose, point), goal = position(pose, point.id);
+    if (!chain || !goal) return;
     const before = chain.map(id => position(pose, id)!), solved = before.map(entry => entry.clone());
     fabrik(solved, goal, position(pose, point.ikPole));
     // turns[i]: the world turn applied to chain[i] and everything under it.
@@ -283,22 +323,37 @@ export function applyRigPose(pose: AnimationPose, rig: RigData | undefined, box?
         return members;
     };
     for (const armature of rig.armatures) {
-        if (armature.nulls.some(point => point.ikTarget && point.ikSource)) {
+        const solving = armature.nulls.filter(point => isNullIkOn(point, pose.get(point.id)?.ik));
+        if (solving.length) {
             const children = new Map<string, string[]>();
-            for (const node of [...armature.bones, ...armature.nulls]) if (node.parent) {
-                const list = children.get(node.parent);
-                if (list) list.push(node.id); else children.set(node.parent, [node.id]);
+            for (const node of [...armature.bones, ...armature.nulls]) {
+                const parent = rigPoseParent(armature, node);
+                if (!parent) continue;
+                const list = children.get(parent);
+                if (list) list.push(node.id); else children.set(parent, [node.id]);
             }
-            for (const point of armature.nulls) if (point.ikTarget && point.ikSource) solveNullIk(pose, children, point);
+            for (const point of solving) solveNullIk(pose, children, point);
         }
         const entries = Object.entries(armature.weights);
         if (!entries.length) continue;
-        const rest = rigRestWorlds(armature), skins = new Map<string, number[] | null>();
-        // A bone's skin matrix carries its rest pose to its current pose.
+        const rest = rigRestWorlds(armature), skins = new Map<string, number[] | null>(), bones = new Map(armature.bones.map(bone => [bone.id, bone]));
+        // A bone's move from its rest pose; none without a pose or with a flat rest.
+        const move = (id: string | null) => {
+            const node = id ? pose.get(id) : undefined, base = id ? rest.get(id) : undefined;
+            return node && base && base.determinant() !== 0 ? new Matrix4().fromArray(node.matrix).multiply(base.clone().invert()) : new Matrix4();
+        };
+        // A bone as shown: under a piecesOnly bone it poses without that bone's own move (rigPoseParent), which its displays still take.
+        const now = (id: string) => {
+            const found = pose.get(id), above = bones.get(bones.get(id)?.parent ?? '');
+            if (!found || !above?.piecesOnly) return found && new Matrix4().fromArray(found.matrix);
+            const back = move(rigPoseParent(armature, above));
+            return move(above.id).multiply(back.determinant() ? back.invert() : back.identity()).multiply(new Matrix4().fromArray(found.matrix));
+        };
+        // A bone's skin matrix carries its rest pose to its pose as shown.
         const skin = (id: string) => {
             if (!skins.has(id)) {
-                const node = pose.get(id), base = rest.get(id);
-                skins.set(id, node && base && base.determinant() !== 0 ? new Matrix4().fromArray(node.matrix).multiply(base.clone().invert()).elements : null);
+                const shown = now(id), base = rest.get(id);
+                skins.set(id, shown && base && base.determinant() !== 0 ? shown.multiply(base.clone().invert()).elements : null);
             }
             return skins.get(id)!;
         };
@@ -311,7 +366,6 @@ export function applyRigPose(pose: AnimationPose, rig: RigData | undefined, box?
             }
             return shapes.get(id);
         };
-        const now = (bone: string) => { const found = pose.get(bone); return found && new Matrix4().fromArray(found.matrix); };
         const blend = new Array<number>(16);
         for (const [id, weights] of entries) {
             const node = pose.get(id);

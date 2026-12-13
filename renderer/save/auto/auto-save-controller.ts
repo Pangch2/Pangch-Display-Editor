@@ -4,7 +4,8 @@ import type { ProjectSaveResult } from '../project-file-store.js';
 export type AutoSaveSnapshot = { name: string; data: Uint8Array };
 /** Returns the snapshot, or a generator that yields between pieces of work and yields `true` once the scene has been read. */
 export type AutoSaveCapture = () => AutoSaveSnapshot | Iterator<unknown, AutoSaveSnapshot>;
-type AutoSaveProject = { capture: AutoSaveCapture; baseline?: string; ready: Promise<void>; revision: number; suspended: boolean; error?: string };
+// checked: the change count when the last capture that matched the baseline (or was saved) began; while it holds, the scene is not read again.
+type AutoSaveProject = { capture: AutoSaveCapture; baseline?: string; checked?: number; ready: Promise<void>; revision: number; suspended: boolean; error?: string };
 
 // Work per slice before the page gets a turn; long captures stay under a frame or two at a time.
 const sliceMs = 8;
@@ -37,11 +38,11 @@ export class AutoSaveController {
     private timer: ReturnType<typeof setInterval> | undefined;
     private running = false;
 
-    /** changes: a count that moves whenever the user may have edited something (history, typing, clicks). */
+    /** changes: a count that moves whenever the user may have edited something (history, typing, clicks); without it every cycle reads the scene. */
     constructor(private flush: () => Promise<void>,
         private save: (id: string, snapshot: AutoSaveSnapshot, maximum: number) => Promise<ProjectSaveResult>,
         private reportError: (error: string) => void,
-        private changes: () => number = () => 0) {}
+        private changes?: () => number) {}
 
     register(id: string, capture: AutoSaveCapture): void {
         const project: AutoSaveProject = { capture, revision: 0, suspended: false, ready: Promise.resolve() };
@@ -53,7 +54,7 @@ export class AutoSaveController {
     forget(id: string): void { this.projects.delete(id); this.reportErrors(); }
     suspend(id: string): void {
         const project = this.projects.get(id);
-        if (project) { project.revision++; project.suspended = true; }
+        if (project) { project.revision++; project.checked = undefined; project.suspended = true; }
     }
     resume(id: string): void {
         const project = this.projects.get(id);
@@ -61,7 +62,7 @@ export class AutoSaveController {
     }
     /** Drops captures in progress because the scene they read is about to be swapped; the next cycle captures again. */
     cancel(): void {
-        for (const project of this.projects.values()) project.revision++;
+        for (const project of this.projects.values()) { project.revision++; project.checked = undefined; }
     }
 
     configure(settings: AutoSaveSettings): void {
@@ -84,20 +85,21 @@ export class AutoSaveController {
         try {
             await this.flush();
             // Every tab is captured before any is written, so a slow write cannot mix in later edits.
-            const snapshots: (typeof requests[number] & { snapshot: AutoSaveSnapshot })[] = [];
+            const snapshots: (typeof requests[number] & { snapshot: AutoSaveSnapshot; changes?: number })[] = [];
             for (const request of requests) {
                 await request.project.ready;
-                if (!current(request)) continue;
+                const changes = this.changes?.();
+                if (!current(request) || (changes !== undefined && changes === request.project.checked)) continue;
                 try {
                     const snapshot = await this.capture(request.project.capture, () => current(request));
-                    if (snapshot) snapshots.push({ ...request, snapshot });
+                    if (snapshot) snapshots.push({ ...request, snapshot, changes });
                 } catch (error) { if (current(request)) request.project.error = String(error); }
             }
             const changed: (typeof snapshots[number] & { hash: string })[] = [];
             for (const request of snapshots) {
                 const hash = await contentHash(request.snapshot.data);
                 if (!current(request)) continue;
-                if (hash === request.project.baseline) request.project.error = undefined;
+                if (hash === request.project.baseline) { request.project.error = undefined; request.project.checked = request.changes; }
                 else changed.push({ ...request, hash });
             }
             for (const request of changed) {
@@ -106,7 +108,7 @@ export class AutoSaveController {
                 try {
                     const result = await this.save(id, snapshot, this.settings.maximum);
                     if (!current(request)) continue;
-                    if (result.success) { project.baseline = request.hash; project.error = undefined; }
+                    if (result.success) { project.baseline = request.hash; project.checked = request.changes; project.error = undefined; }
                     else if (!result.canceled) project.error = `${snapshot.name || '새 프로젝트'}: ${result.error ?? '자동저장 실패'}`;
                 } catch (error) { if (current(request)) project.error = String(error); }
             }
@@ -117,11 +119,14 @@ export class AutoSaveController {
 
     // The baseline is the state as registered: an edit while the scene is being read drops it, so the next cycle saves instead.
     private async setBaseline(id: string, project: AutoSaveProject): Promise<void> {
-        const changes = this.changes(), revision = project.revision;
-        const valid = (read: boolean) => this.projects.get(id) === project && project.revision === revision && (read || this.changes() === changes);
+        const changes = this.changes?.(), revision = project.revision;
+        const valid = (read: boolean) => this.projects.get(id) === project && project.revision === revision && (read || this.changes?.() === changes);
         try {
             const snapshot = await this.capture(project.capture, valid);
-            if (snapshot) project.baseline = await contentHash(snapshot.data);
+            if (snapshot) {
+                project.baseline = await contentHash(snapshot.data);
+                if (valid(true)) project.checked = changes;
+            }
         } catch (error) { if (valid(true)) project.error = String(error); }
         this.reportErrors();
     }

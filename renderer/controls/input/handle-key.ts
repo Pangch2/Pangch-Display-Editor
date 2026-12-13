@@ -27,7 +27,7 @@ import { isShortcutPressed, matchesShortcut, toggleFineAdjust, type ShortcutId }
 import { isAnimationCameraPreview } from '../../animation/animation-camera';
 import { copySelection, pasteSelection, isSelectionPastePending } from './selection-clipboard';
 import type { ObjectBatch } from '../../scene-store/object-access';
-import { clearRigClipboard, rigEditAction, rigSelectAll, rigSelectionBox, selectedRigNode } from '../../rig/rig-view';
+import { clearRigClipboard, resetRigPivot, rigEditAction, rigSelectAll, rigSelectionBox, selectedRigNode } from '../../rig/rig-view';
 
 // ─── Local types ──────────────────────────────────────────────────────────────
 
@@ -516,6 +516,7 @@ export function initHandleKey(p: HandleKeyParams): TransformToolbarControls {
 
         if (matchesShortcut(event, 'resetPivot')) {
             event.preventDefault();
+            if (!p.hasAnySelection() && resetRigPivot()) return;
                 const _pivotResetFlags: PivotResetFlags = {
                     isCustomPivot:               p.state.isCustomPivot,
                     multiExplicitPivot:          p.state.multiSelectionExplicitPivot,

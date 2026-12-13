@@ -1,6 +1,6 @@
 import { Matrix4, Vector3, type Group } from 'three/webgpu';
 import type { GroupData } from '../controls/grouping/group';
-import { animationClips, keyTransform, transformMatrix, validateAnimation, type AnimationClip, type AnimationData, type AnimationKey, type AnimationTrack } from './animation-data';
+import { animationClips, keyTransform, keyUsesChannels, transformMatrix, validateAnimation, type AnimationClip, type AnimationData, type AnimationKey, type AnimationTrack } from './animation-data';
 import { addAnimationIk } from './animation-ik';
 import { captureAnimationSnapshot, evaluateAnimation, simplifyBakedKeys, type AnimationPose } from './animation-state';
 
@@ -47,7 +47,7 @@ export function exportAnimationFile(root: Group, clips: AnimationClip[]): string
             if (!rest) continue;
             const inverse = rest.frame.clone().invert(), first = track.keys[0].tick, last = track.keys[track.keys.length - 1].tick;
             // Channel keys and expressions only sample exactly, so they are baked per tick and simplified below.
-            const dense = track.keys.some(key => key.channels || key.values || key.pre || key.curves);
+            const dense = track.keys.some(keyUsesChannels);
             if (dense && last - first > 100_000) throw new Error('100,000틱을 넘는 본 트랙은 내보낼 수 없습니다.');
             const ticks = dense ? Array.from({ length: last - first + 1 }, (_, index) => first + index) : track.keys.map(key => key.tick);
             const keys = ticks.map((tick): AnimationKey => {

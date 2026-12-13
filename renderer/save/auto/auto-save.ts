@@ -1,6 +1,6 @@
 import { AutoSaveController } from './auto-save-controller';
 import { readAutoSaveSettings } from './auto-save-settings';
-import { flushProjectEdits } from '../pending-edits';
+import { flushProjectEdits, projectEditCount } from '../pending-edits';
 import { historyChangeCount } from '../../controls/undo-redo/undo-redo';
 
 // Input that may edit without history (typing, panel clicks, drops); viewport presses only move the camera or select.
@@ -18,7 +18,7 @@ export const autoSave = new AutoSaveController(flushProjectEdits,
         autoSaveError = error;
         window.dispatchEvent(new CustomEvent('pde:auto-save-error', { detail: error }));
     },
-    () => historyChangeCount() + userInputs);
+    () => historyChangeCount() + userInputs + projectEditCount());
 
 autoSave.configure(readAutoSaveSettings(localStorage));
 window.addEventListener('pde:auto-save-settings-changed', () => autoSave.configure(readAutoSaveSettings(localStorage)));

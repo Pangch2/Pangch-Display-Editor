@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { compressPdeProject, type ProjectSaveResult } from '../project-file-store.js';
+import { compressPdeProjectAsync, type ProjectSaveResult } from '../project-file-store.js';
 
 type AutoSaveFolder = { name: string; folder: string; revision: number };
 const autoSaveFilePattern = /^auto-save-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\.pde$/;
@@ -59,7 +59,7 @@ export class AutoSaveFileStore {
             const filename = `auto-save-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}.pde`;
             const target = path.join(folder, filename);
             const temporary = target + '.tmp';
-            const compressed = compressPdeProject(data);
+            const compressed = await compressPdeProjectAsync(data);
             const file = await fs.open(temporary, 'wx');
             temporaryPath = temporary;
             try { await file.writeFile(compressed); await file.sync(); } finally { await file.close(); }

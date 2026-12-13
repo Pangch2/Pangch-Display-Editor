@@ -2,14 +2,15 @@ import { Matrix4, type Group } from 'three/webgpu';
 import { animationSession, renderModelTransform } from '../animation/animation-state';
 import { updateSelectionOverlayObject } from '../controls/selection/overlay';
 import { getInstanceCount, getInstanceLocalBox, markInstanceRows, objectRef, type ObjectBatch } from '../scene-store/object-access';
-import { rigJointBone, rigRestWorlds, type RigData } from './rig-data';
-import { isBoneMode } from './rig-view';
-import { rigJointMatrix, type RigJointDisplay } from './rig-pose';
+import { isNullIkOn, rigDescendants, rigJointBone, rigRestWorlds, type RigData } from './rig-data';
+import { isBoneMode, rigIkPreview } from './rig-view';
+import { applyRigPose, hasNullIk, rigJointMatrix, rigRestPose, type RigJointDisplay } from './rig-pose';
 
 /**
  * Edit-mode joint preview: the GPU shows each joint piece filled for the bones' current bend while the scene keeps the modeled
  * piece, so saving, undo and editing never see the preview (summon export asks for it: rigJointPreviewMatrices). Before a render a piece's row holds its preview and is marked
  * for upload only when it changed; after the render the modeled matrix goes back without a mark, so the GPU keeps the preview.
+ * The IK preview (rigIkPreview) goes the same way: an armature with null IK shows its displays as the animation preview poses them.
  */
 let enabled = true;
 type Slot = { mesh: ObjectBatch; instanceId: number; matrix: Matrix4 };
@@ -27,33 +28,55 @@ export function setRigJointPreview(on: boolean): void {
 
 /** In bone mode, while the preview reshapes joint pieces (edit mode), hand moves of a piece are refused: the scene holds a shape not drawn. */
 export function isRigJointLocked(root: Group, ids: Iterable<string>): boolean {
-    const rig = root.userData.rig as RigData | undefined;
-    if (!enabled || !isBoneMode() || !rig || animationSession(root).enabled) return false;
-    for (const id of ids) if (rig.armatures.some(armature => armature.weights[id] && rigJointBone(armature, armature.weights[id]))) return true;
+    const rig = root.userData.rig as RigData | undefined, ik = rigIkPreview();
+    if (!(enabled || ik) || !isBoneMode() || !rig || animationSession(root).enabled) return false;
+    const list = [...ids];
+    for (const armature of rig.armatures) {
+        const solved = ik && hasNullIk(armature);
+        // IK turns a chain's first bone and everything under it; the IK preview fills that armature's joints too.
+        const moved = solved && new Set(armature.nulls.flatMap(point => isNullIkOn(point)
+            ? [point.ikSource!, ...rigDescendants(armature, point.ikSource).map(node => node.id)] : []));
+        for (const id of list) {
+            const weights = armature.weights[id];
+            if (weights && ((enabled || solved) && rigJointBone(armature, weights) || moved && Object.keys(weights).some(bone => moved.has(bone)))) return true;
+        }
+    }
     return false;
 }
 /** Events after which isRigJointLocked may answer differently. */
-export const rigJointLockEvents = ['pde:rig-joint-preview-changed', 'pde:bone-mode-changed', 'pde:rig-changed', 'pde:animation-mode-changed', 'pde:history-restored'];
+export const rigJointLockEvents = ['pde:rig-joint-preview-changed', 'pde:rig-ik-preview-changed', 'pde:bone-mode-changed', 'pde:rig-changed', 'pde:animation-mode-changed', 'pde:history-restored'];
 
 function previews(root: Group): Map<string, Slot> {
-    const wanted = new Map<string, Slot>(), rig = root.userData.rig as RigData | undefined;
+    const wanted = new Map<string, Slot>(), rig = root.userData.rig as RigData | undefined, ik = rigIkPreview();
     // Outside bone mode displays move freely: the pieces stay as modeled rather than refit to each move.
-    if (!enabled || !isBoneMode() || animationSession(root).enabled || !rig) return wanted;
+    if (!(enabled || ik) || !isBoneMode() || animationSession(root).enabled || !rig) return wanted;
     const fromRoot = root.matrixWorld.clone().invert();
     // A display as modeled: its root-space matrix and model box (for joint pieces and the arms they meet), and its row.
-    const shapes = new Map<string, (RigJointDisplay & { mesh: ObjectBatch; instanceId: number; toRoot: Matrix4; instance: Matrix4 }) | undefined>();
+    const shapes = new Map<string, (RigJointDisplay & { mesh: ObjectBatch; instanceId: number; toRoot: Matrix4; instance: Matrix4; model: Matrix4 }) | undefined>();
     const display = (id: string) => {
         if (shapes.has(id)) return shapes.get(id);
         const ref = objectRef(root, id), valid = ref && ref.instanceId < getInstanceCount(ref.mesh);
         const model = valid ? renderModelTransform(root, id, ref.mesh, ref.instanceId) : undefined, box = valid ? getInstanceLocalBox(ref.mesh, ref.instanceId)?.applyMatrix4(model!) : undefined;
         if (!ref || !box) { shapes.set(id, undefined); return undefined; }
         const instance = ref.mesh.getMatrixAt(ref.instanceId, new Matrix4()), toRoot = fromRoot.clone().multiply(ref.mesh.matrixWorld);
-        const shape = { mesh: ref.mesh, instanceId: ref.instanceId, toRoot, instance, box, matrix: toRoot.clone().multiply(instance).multiply(model!.clone().invert()) };
+        const shape = { mesh: ref.mesh, instanceId: ref.instanceId, toRoot, instance, box, model: model!, matrix: toRoot.clone().multiply(instance).multiply(model!.clone().invert()) };
         shapes.set(id, shape);
         return shape;
     };
     for (const armature of rig.armatures) {
-        if (!armature.bones.some(bone => bone.joint)) continue;
+        if (ik && hasNullIk(armature)) {
+            // The chains reach their nulls and the displays follow, skinned and joint-filled as in the animation preview.
+            const pose = rigRestPose(armature), ids = Object.keys(armature.weights).filter(id => display(id));
+            for (const id of ids) pose.set(id, { type: 'object', parent: null, matrix: display(id)!.matrix.toArray() });
+            applyRigPose(pose, { armatures: [armature] }, id => display(id)?.box);
+            for (const id of ids) {
+                const shape = display(id)!, posed = pose.get(id)!.matrix;
+                if (posed.every((value, index) => value === shape.matrix.elements[index])) continue;
+                wanted.set(id, { mesh: shape.mesh, instanceId: shape.instanceId, matrix: shape.toRoot.clone().invert().multiply(new Matrix4().fromArray(posed)).multiply(shape.model) });
+            }
+            continue;
+        }
+        if (!enabled || !armature.bones.some(bone => bone.joint)) continue;
         let rest: Map<string, Matrix4> | undefined;
         for (const [id, weights] of Object.entries(armature.weights)) {
             const shape = rigJointBone(armature, weights) && display(id);

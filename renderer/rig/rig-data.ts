@@ -5,8 +5,10 @@ export type Vec3 = [number, number, number];
 /**
  * A Blockbench armature bone. `origin` is where it turns, given like Blockbench in its parent's unrotated frame (its offset from the
  * parent's origin turns with the parent); `rotation` (degrees, ZYX like Blockbench) turns its own frame, and the bone points along its +Y.
+ * piecesOnly: its move carries the displays of its child bones but not the bones; they pose under its own pose parent (rigPoseParent),
+ * so what hangs from them stays (a torso control turning only the torso pieces, the arms and legs left where they are).
  */
-export type RigBone = { id: string; name: string; parent: string | null; origin: Vec3; rotation: Vec3; length: number; width: number; color: number; joint?: RigJoint; hidden?: true };
+export type RigBone = { id: string; name: string; parent: string | null; origin: Vec3; rotation: Vec3; length: number; width: number; color: number; joint?: RigJoint; piecesOnly?: true; hidden?: true };
 /**
  * A joint at this bone's origin (straight is this bone with no rotation of its own). A display weighted to this bone and its parent
  * only is the joint piece: at any bend it is sheared to bridge the gap the bend opens with a flat chamfer from where the parent's own
@@ -14,8 +16,10 @@ export type RigBone = { id: string; name: string; parent: string | null; origin:
  * `start`/`end` (degrees) are left from an earlier blend toward the fill and no longer used; files keep them.
  */
 export type RigJoint = { start: number; end: number };
-/** A Blockbench null object: never exported; with ikTarget (chain end bone) and ikSource (chain start bone) the chain reaches for it. */
-export type RigNull = { id: string; name: string; parent: string | null; position: Vec3; ikTarget?: string; ikSource?: string; ikPole?: string; hidden?: true };
+/** A Blockbench null object: never exported; with ikTarget (chain end bone) and ikSource (chain start bone) the chain reaches for it unless ikOff. */
+export type RigNull = { id: string; name: string; parent: string | null; position: Vec3; ikTarget?: string; ikSource?: string; ikPole?: string; ikOff?: true; hidden?: true };
+/** keyed: an animation's IK key at this tick, over the null's own setting. */
+export const isNullIkOn = (point: RigNull, keyed?: boolean): boolean => !!point.ikTarget && !!point.ikSource && (keyed ?? !point.ikOff);
 /**
  * weights: display uuid → bone id → weight. A display is one skinned "vertex": it follows the weighted blend of its bones' moves.
  * hidden (here or on a node): the bone panel's eye, hiding it and what is under it in the viewport only, as a scene item's eye.
@@ -102,13 +106,24 @@ export function setRigRestWorld(armature: RigArmature, id: string, world: Matrix
     }
 }
 
-export function rigDescendants(armature: RigArmature, id: string): (RigBone | RigNull)[] {
+export function rigDescendants(armature: RigArmature, id: string, parentOf = (node: RigBone | RigNull) => node.parent): (RigBone | RigNull)[] {
     const result: (RigBone | RigNull)[] = [], queue = [id];
     while (queue.length) {
         const parent = queue.shift()!;
-        for (const node of [...armature.bones, ...armature.nulls]) if (node.parent === parent && !result.includes(node)) { result.push(node); queue.push(node.id); }
+        for (const node of [...armature.bones, ...armature.nulls]) if (parentOf(node) === parent && !result.includes(node)) { result.push(node); queue.push(node.id); }
     }
     return result;
+}
+
+/** The bone a bone or null poses under in animation: past piecesOnly bones, whose moves reach only their child bones' displays (applyRigPose). */
+export function rigPoseParent(armature: RigArmature, node: RigBone | RigNull): string | null {
+    let parent = node.parent;
+    for (let guard = 0; parent && guard <= armature.bones.length; guard++) {
+        const bone = armature.bones.find(entry => entry.id === parent);
+        if (!bone?.piecesOnly) break;
+        parent = bone.parent;
+    }
+    return parent;
 }
 
 function uniqueName(names: string[], base: string): string {
@@ -148,6 +163,35 @@ export function addRigNull(root: Group, armatureId: string, parent: string | nul
     const point: RigNull = { id: crypto.randomUUID(), name: uniqueName(armature.nulls.map(entry => entry.name), 'null'), parent: parentBone?.id ?? null, position: tip(parentBone) };
     armature.nulls.push(point);
     return point;
+}
+
+/**
+ * Null IK ending at a bone, as Blender's Add IK: the IK null sits on that bone's origin (nothing moves at rest) at the top level, so the
+ * chain's parents moving leave it planted; `chain` bones above it turn. A pole null (side: +1/-1 along Z, 0 none) goes half the chain's
+ * length out from the chain's middle joint.
+ */
+export function addRigIk(root: Group, targetId: string, chain: number, side: number): RigNull {
+    const found = findRigNode(root, targetId), armature = found?.armature, target = found?.bone;
+    if (!armature || !target) throw new Error('IK 끝 본을 선택해 주세요.');
+    const ids = [target.id];
+    for (let parent = target.parent; parent && ids.length <= chain; parent = armature.bones.find(bone => bone.id === parent)?.parent ?? null) ids.unshift(parent);
+    if (ids.length < 2) throw new Error('부모 본이 있는 본만 IK 끝 본이 될 수 있습니다.');
+    const worlds = rigRestWorlds(armature), at = (id: string) => new Vector3().setFromMatrixPosition(worlds.get(id)!);
+    // A top-level null's position is its root-space spot.
+    const place = (name: string, position: Vector3) => {
+        const point = addRigNull(root, armature.id, null);
+        point.name = uniqueName(armature.nulls.map(entry => entry.name), name);
+        point.position = position.toArray() as Vec3;
+        return point;
+    };
+    const ik = place(`${target.name} IK`, at(target.id));
+    ik.ikTarget = target.id;
+    ik.ikSource = ids[0];
+    if (side && ids.length > 2) {
+        const length = ids.slice(1).reduce((sum, id, index) => sum + at(id).distanceTo(at(ids[index])), 0);
+        ik.ikPole = place(`${target.name} 폴`, at(ids[Math.floor(ids.length / 2)]).add(new Vector3(0, 0, Math.sign(side) * length / 2))).id;
+    }
+    return ik;
 }
 
 export function removeRigNode(root: Group, id: string): void {
@@ -214,6 +258,30 @@ export function reparentRigNode(armature: RigArmature, id: string, parent: strin
     const world = rigRestWorlds(armature).get(id)!;
     node.parent = parent;
     setRigRestWorld(armature, id, world);
+}
+
+/**
+ * Moves bones or nulls (no one under another) beside a node of their armature, under its parent, keeping where they are. The lists'
+ * order is the panel's sibling order; bones list before nulls, so beside a node of the other kind they go to the nearest end.
+ */
+export function moveRigNodesBeside(armature: RigArmature, ids: string[], target: string, after: boolean): void {
+    const anchor = armature.bones.find(bone => bone.id === target) ?? armature.nulls.find(point => point.id === target);
+    if (!anchor || ids.includes(target)) throw new Error('옮길 자리를 찾을 수 없습니다.');
+    for (const id of ids) reparentRigNode(armature, id, anchor.parent);
+    for (const list of [armature.bones, armature.nulls] as (RigBone | RigNull)[][]) {
+        const moving = list.filter(node => ids.includes(node.id)), rest = list.filter(node => !ids.includes(node.id)), at = rest.indexOf(anchor);
+        if (!moving.length) continue;
+        rest.splice(at >= 0 ? at + Number(after) : list === armature.bones ? rest.length : 0, 0, ...moving);
+        list.splice(0, list.length, ...rest);
+    }
+}
+
+/** Moves a null before or after another of its armature, keeping its parent: IK nulls are solved in this order (applyRigPose). */
+export function moveRigNull(armature: RigArmature, id: string, target: string, after: boolean): void {
+    const point = armature.nulls.find(entry => entry.id === id), anchor = armature.nulls.find(entry => entry.id === target);
+    if (!point || !anchor || point === anchor) throw new Error('옮길 자리를 찾을 수 없습니다.');
+    armature.nulls.splice(armature.nulls.indexOf(point), 1);
+    armature.nulls.splice(armature.nulls.indexOf(anchor) + Number(after), 0, point);
 }
 
 function objectCenter(root: Group, id: string): Vector3 | undefined {
@@ -423,13 +491,13 @@ export function validateRig(value: any, objects: Set<string>): asserts value is 
         const bones = new Set<string>(), nulls = new Set<string>();
         for (const bone of armature.bones) {
             if (!bone || !text(bone.name) || !vector(bone.origin) || !vector(bone.rotation) || !(bone.length >= 0 && bone.length < 1e6) || !(bone.width >= 0 && bone.width < 1e6)
-                || !Number.isSafeInteger(bone.color) || !hiddenFlag(bone.hidden)) throw new Error('잘못된 본입니다.');
+                || !Number.isSafeInteger(bone.color) || !hiddenFlag(bone.hidden) || !hiddenFlag(bone.piecesOnly)) throw new Error('잘못된 본입니다.');
             if (bone.joint !== undefined && !(bone.joint && typeof bone.joint.start === 'number' && typeof bone.joint.end === 'number'
                 && bone.joint.start >= 0 && bone.joint.end > bone.joint.start && bone.joint.end <= 180)) throw new Error('잘못된 관절 설정입니다.');
             unique(bone.id); bones.add(bone.id);
         }
         for (const point of armature.nulls) {
-            if (!point || !text(point.name) || !vector(point.position) || !hiddenFlag(point.hidden)) throw new Error('잘못된 Null 오브젝트입니다.');
+            if (!point || !text(point.name) || !vector(point.position) || !hiddenFlag(point.hidden) || !hiddenFlag(point.ikOff)) throw new Error('잘못된 Null 오브젝트입니다.');
             unique(point.id); nulls.add(point.id);
         }
         const parents = new Map<string, string | null>(armature.bones.map((bone: RigBone) => [bone.id, bone.parent]));

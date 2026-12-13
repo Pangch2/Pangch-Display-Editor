@@ -88,7 +88,7 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     baked.clips.forEach((clip, index) => {
         // The clip ends in the tick of its last frame, or after the loop delay.
         const end = clip.frames.length - 1 + (clip.loopMode === 'loop' ? clip.loopDelay : 0);
-        const ticks = Array.from({ length: end + 1 }, (_, tick) => tick).filter(tick => tick === end || !!clip.frames[tick]?.size);
+        const ticks = Array.from({ length: end + 1 }, (_, tick) => tick).filter(tick => tick === end || !!clip.frames[tick]?.size || clip.commands?.has(tick));
         // Every clip starts at tick 0, so a part's duration is known from its first entry in the clip on.
         let first: string[] = [];
         const durations = new Map<number, SnbtValue>();
@@ -131,7 +131,9 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
             show.push(...single);
             if (!tick) first = show;
             // A loop starts again at clip tick 0 the next tick; once shows tick 0 again before it stops.
-            fn(`c${index}/${tick}/b`, [...show, ...tick < end ? [] : clip.loopMode === 'loop' ? [`scoreboard players set @s ${ns}.t -1`]
+            // Particle and sound commands stay out of `first`, so a once clip's closing frame-0 pose does not run them again.
+            const commands = (clip.commands?.get(tick) ?? []).map(command => `execute at @s run ${command}`);
+            fn(`c${index}/${tick}/b`, [...show, ...commands, ...tick < end ? [] : clip.loopMode === 'loop' ? [`scoreboard players set @s ${ns}.t -1`]
                 : [...clip.loopMode === 'once' ? first : [], `function ${ns}:zz/stop`]]);
         });
         tree(`c${index}/d`, `${ns}.t`, ticks, tick => `${ns}:c${index}/${tick}/b`);

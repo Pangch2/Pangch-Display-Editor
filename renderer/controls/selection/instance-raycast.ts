@@ -638,6 +638,15 @@ if (import.meta.env.DEV) {
         'Text display instance bounds must use its own layout.'
     );
 
+    // Two identical moves of +2 change only the high bits of a float word; the old word hash cancelled them out.
+    const pairGeometry = new BufferGeometry();
+    pairGeometry.boundingBox = new Box3(new Vector3(), new Vector3(1, 1, 1));
+    const pair = new ObjectBatch(pairGeometry, undefined, 2);
+    getBoundsTree(pair);
+    for (const id of [0, 1]) pair.setMatrixAt(id, new Matrix4().makeTranslation(0, 2, 0));
+    console.assert(getBoundsTree(pair)?.bounds[1] === 2, 'Picking bounds must follow objects moved by a snapped step.');
+    pairGeometry.dispose();
+
     const pickingGeometry = geometry.clone();
     pickingGeometry.setAttribute('textDisplayLayout', new InstancedBufferAttribute(new Float32Array([
         -1, 3, 2, 4,

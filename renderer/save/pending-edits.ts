@@ -1,8 +1,15 @@
 const pendingEdits = new Set<Promise<unknown>>();
 const inputEdits = new Set<Promise<unknown>>();
 const editFlushers = new Set<() => Promise<void>>();
+let editCount = 0;
+
+/** Moves whenever an edit starts, including async ones nobody typed (texture loads, IPC-driven loads). */
+export function projectEditCount(): number {
+    return editCount;
+}
 
 export function trackProjectEdit<T>(promise: Promise<T>): Promise<T> {
+    editCount++;
     pendingEdits.add(promise);
     void promise.then(() => pendingEdits.delete(promise), () => pendingEdits.delete(promise));
     return promise;
@@ -15,6 +22,7 @@ export function trackProjectInputEdit<T>(promise: Promise<T>): Promise<T> {
 }
 
 export function queueProjectEdit(flush: () => Promise<void>): void {
+    editCount++;
     editFlushers.add(flush);
 }
 

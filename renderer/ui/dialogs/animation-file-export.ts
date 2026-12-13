@@ -2,7 +2,7 @@ import { loadedObjectGroup as root } from '../../load-project/display/display-in
 import { animationClips } from '../../animation/animation-data';
 import { animationData, animationProjectData } from '../../animation/animation-state';
 import { exportAnimationFile } from '../../animation/animation-retarget';
-import { openWithAnimation, closeWithAnimation } from '../common/ui-open-close.js';
+import { openWithAnimation, closeWithAnimation, closeOnBackdropClick } from '../common/ui-open-close.js';
 
 const dialog = document.createElement('dialog');
 dialog.id = 'animation-file-export-dialog';
@@ -35,11 +35,7 @@ dialog.addEventListener('cancel', event => {
   event.preventDefault();
   closeAnimationFileExport();
 });
-dialog.addEventListener('click', event => {
-  if (event.target !== dialog) return;
-  const bounds = dialog.getBoundingClientRect();
-  if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) closeAnimationFileExport();
-});
+closeOnBackdropClick(dialog, closeAnimationFileExport);
 dialog.addEventListener('keydown', event => {
   if (event.key === 'Escape') {
     event.preventDefault();

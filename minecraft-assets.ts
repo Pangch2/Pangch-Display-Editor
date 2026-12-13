@@ -16,6 +16,7 @@ export const minecraftAssetPrefixes = [
   'assets/minecraft/textures/item/',
   'assets/minecraft/textures/font/',
   'assets/minecraft/textures/particle/',
+  'assets/minecraft/particles/',
   'assets/minecraft/textures/block/',
   'assets/minecraft/textures/environment/end_sky.png',
   'assets/minecraft/textures/environment/celestial/',

@@ -1,5 +1,5 @@
 import { getAssetBytes, getAssetUrl } from '../../asset-manager';
-import { closeWithAnimation, openWithAnimation } from './ui-open-close.js';
+import { closeOnBackdropClick, closeWithAnimation, openWithAnimation } from './ui-open-close.js';
 
 type SpriteAtlasEntry = { name: string; id: string; url: string };
 type SpriteEntry = { id: string; x: number; y: number; width: number; height: number };
@@ -247,7 +247,7 @@ canvas.addEventListener('click', event => {
   if (sprite) applySelection(() => onSelectSprite(sprite.id), '스프라이트 선택에 실패했습니다.');
 });
 overlay.querySelector<HTMLButtonElement>('header button')!.addEventListener('click', closePicker);
-overlay.addEventListener('click', event => { if (event.target === overlay) closePicker(); });
+closeOnBackdropClick(overlay, closePicker);
 document.addEventListener('keydown', event => { if (event.key === 'Escape' && !overlay.hidden) closePicker(); });
 
 if (import.meta.env.DEV) {

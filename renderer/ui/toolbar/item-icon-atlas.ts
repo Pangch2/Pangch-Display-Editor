@@ -292,11 +292,13 @@ if (import.meta.env.DEV) {
     );
 }
 
+export type CreativeTab = { name?: string; icon?: string; items: string[] };
 export type ItemIconAtlas = {
     itemImage: ImageBitmap;
     blockImage: ImageBitmap;
     itemIcons: IconMap;
     blockIcons: IconMap;
+    tabs: CreativeTab[];
 };
 
 let atlasPromise: Promise<ItemIconAtlas> | null = null;
@@ -555,7 +557,8 @@ async function loadAtlases(): Promise<ItemIconAtlas | null> {
         itemImage,
         blockImage,
         itemIcons: createIconMap(itemNames, Math.max(1, Math.floor(itemImage.width / iconSize))),
-        blockIcons: createIconMap(blockNames, Math.max(1, Math.floor(blockImage.width / iconSize)))
+        blockIcons: createIconMap(blockNames, Math.max(1, Math.floor(blockImage.width / iconSize))),
+        tabs: list?.tabs ?? []
     };
 }
 
@@ -595,7 +598,7 @@ async function createAtlases(): Promise<ItemIconAtlas> {
         const itemImage = items.image.transferToImageBitmap();
         try {
             const blockImage = blocks.image.transferToImageBitmap();
-            return { itemImage, blockImage, itemIcons: items.icons, blockIcons: blocks.icons };
+            return { itemImage, blockImage, itemIcons: items.icons, blockIcons: blocks.icons, tabs: list?.tabs ?? [] };
         } catch (error) {
             itemImage.close();
             throw error;

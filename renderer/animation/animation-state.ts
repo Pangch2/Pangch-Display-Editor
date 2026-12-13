@@ -1,8 +1,8 @@
 import { Group, Matrix3, Matrix4, Quaternion, Vector3, type Box3 } from 'three/webgpu';
 import { deferredPlayerHeadTexture, getPlayerHeadRenderMatrix, getPlayerHeadTexture, previewPlayerHeadTextures } from '../load-project/display/player-head-atlas';
 import { getGroupWorldMatrix, shouldUseGroupPivot, normalizePivotToVector3, type GroupData } from '../controls/grouping/group';
-import { activeAnimation, animationClips, minecraftTransformParts, animationLayers, animationLayerPlayback, animationTimelineEnd, animationChannels, animationPlayback, channelValue, isDisplayReplacement, keyCurve, keyHasChannel, keyTransform, putKey, sampleTrack, setKeyCurve,
-    sampleChannelValues, offsetAnimationChannel, sampleTexture, clipKeyTicks, interpolationTick, sampleProperties, samplePivot, transformMatrix, type AnimationData, type AnimationClip, type AnimationChannel,
+import { activeAnimation, animationClips, keyUsesChannels, minecraftTransformParts, animationLayers, animationLayerPlayback, animationTimelineEnd, animationChannels, animationPlayback, channelValue, isDisplayReplacement, keyCurve, keyHasChannel, keyTransform, putKey, sampleTrack, setKeyCurve,
+    sampleChannelValues, offsetAnimationChannel, sampleTexture, clipKeyTicks, interpolationTick, sampleProperties, samplePivot, sampleIk, transformMatrix, type AnimationData, type AnimationClip, type AnimationChannel,
     type AnimationTrack, type AnimationProperties, type AnimationVector, type AnimationCurve, type AnimationTransform, type AnimationLayerTiming, type AnimationLayerCarry, type AnimationIk, layerRanges, setLayerRanges } from './animation-data';
 import { applyAnimationIk, ikBones } from './animation-ik';
 import { applyRigPose, hasRigSkin, rigPoseNodes } from '../rig/rig-pose';
@@ -18,7 +18,7 @@ import { getBatchMatrixVersion, getDisplayType, getInstanceHasHat, getInstanceLo
     objectRef, readInstanceMatrix, setInstanceIsCustomPivot, setInstanceMatrix, setInstancePivot, type ObjectBatch } from '../scene-store/object-access';
 
 type PoseNode = { type: 'group' | 'object' | 'bone' | 'null'; parent: string | null; matrix: number[]; texture?: string; hasHat?: boolean; properties?: AnimationProperties;
-    pivot?: number[]; isCustomPivot?: boolean; animatePivot?: boolean; matrixAutoUpdate?: boolean };
+    pivot?: number[]; isCustomPivot?: boolean; animatePivot?: boolean; matrixAutoUpdate?: boolean; ik?: boolean };
 export type AnimationPose = Map<string, PoseNode>;
 type AnimationSession = { enabled: boolean; tick: number; base: AnimationPose; local: AnimationPose; playbackTick?: number;
     playbackSeconds?: number; playbackFinished?: boolean; transition?: { from: AnimationPose; duration: number }; meshPreview?: AnimationMeshPreview };
@@ -230,7 +230,7 @@ export function evaluateAnimation(local: AnimationPose, data: AnimationClip | un
             return baseNode;
         }
         const sample = ({ track, rate }: TrackEntry, at: number) => sampleTrack(track.keys, at, rate,
-            track.keys.some(key => key.channels || key.values || key.pre || key.curves) ? localTransform(node) : undefined, pivotKey(baseNode ?? node));
+            track.keys.some(keyUsesChannels) ? localTransform(node) : undefined, pivotKey(baseNode ?? node));
         // A layer over a part that a lower clip also keys adds its change since its first key on top of that clip's pose.
         const sampleEntry = (entry: TrackEntry): Matrix4 => {
             const value = sample(entry, entry.tick), below = entry.below?.track.keys.length ? entry.below : undefined;
@@ -247,6 +247,8 @@ export function evaluateAnimation(local: AnimationPose, data: AnimationClip | un
         }
         const result = { ...node, matrix: value.elements, texture: track ? sampleTexture(track.keys, trackTick, node.texture) : node.texture,
             properties: track ? sampleProperties(track.keys, trackTick, node.properties) : node.properties };
+        // A null's keyed IK switch; a layer that keys none leaves it to the clip below.
+        if (node.type === 'null') for (let at = entry; at && result.ik === undefined; at = at.below) result.ik = sampleIk(at.track.keys, at.tick);
         if (node.animatePivot && node.pivot && baseNode && matrix(baseNode).determinant() !== 0) {
             result.pivot = new Vector3().fromArray(node.pivot).applyMatrix4(matrix(baseNode).invert()).applyMatrix4(value).toArray();
         }
@@ -382,6 +384,29 @@ export function setAnimationEnabled(root: Group, enabled: boolean): void {
     window.dispatchEvent(new Event('pde:animation-mode-changed'));
 }
 
+function previewDisplay(root: Group) {
+    return { ik: animationProjectData(root)?.ik, rig: root.userData.rig as RigData | undefined, box: (id: string) => {
+        const ref = objectRef(root, id);
+        return ref ? getInstanceLocalBox(ref.mesh, ref.instanceId)?.applyMatrix4(renderModelTransform(root, id, ref.mesh, ref.instanceId)) : undefined;
+    } };
+}
+
+/** The primary clip and the clips played with it, at a timeline tick. */
+function previewLayers(root: Group, tick: number) {
+    const data = animationProjectData(root), primary = animationData(root);
+    if (!primary) return undefined;
+    const clips = data ? animationLayers(data, primary) : [];
+    const layers = clips.map(clip => ({ clip, ...animationLayerPlayback(primary, clip, tick) })).filter(frame => frame.tick !== undefined);
+    const timed = clips.some(clip => primary.layerTimings?.some(timing => timing.id === (clip.id ?? 'default')));
+    return [{ clip: primary, tick: timed ? animationPlayback(primary, tick).tick : tick }, ...layers];
+}
+
+/** The pose the preview would show at a tick, without showing it; `rig` stands in for the project's rig (an IK switched off). */
+export function animationPoseAt(root: Group, tick: number, rig?: RigData): AnimationPose {
+    const session = animationSession(root), display = previewDisplay(root);
+    return evaluateAnimation(session.local, animationData(root), tick, session.base, previewLayers(root, tick), rig ? { ...display, rig } : display);
+}
+
 function applyPreview(root: Group, tick: number, layers?: Array<{ clip: AnimationClip; tick: number; carry?: AnimationLayerCarry }>, elapsed = 0): void {
     const session = animationSession(root);
     if (!session.enabled) return;
@@ -392,10 +417,7 @@ function applyPreview(root: Group, tick: number, layers?: Array<{ clip: Animatio
     const groupOnly = !session.transition && !hasPendingAnimationProperties(root) && !hasRigSkin(root) && (layers ?? (clip ? [{ clip, tick }] : [])).every(({ clip, tick }) =>
         clip.tracks.every(track => track.type !== 'object' || !track.keys.length || clip.excludedNodes?.includes(track.id)
             || isUnchangedObjectTrack(track, tick, session.local.get(track.id))));
-    const ik = animationProjectData(root)?.ik, display = { ik, rig: root.userData.rig as RigData | undefined, box: (id: string) => {
-        const ref = objectRef(root, id);
-        return ref ? getInstanceLocalBox(ref.mesh, ref.instanceId)?.applyMatrix4(renderModelTransform(root, id, ref.mesh, ref.instanceId)) : undefined;
-    } };
+    const display = previewDisplay(root), ik = display.ik;
     const animatedGroups = new Set([...(layers ?? (clip ? [{ clip, tick }] : [])).flatMap(({ clip }) =>
         clip.tracks.filter(track => track.type === 'group' && track.keys.length && !clip.excludedNodes?.includes(track.id)).map(track => track.id)),
         ...ikBones(session.local, ik)]);
@@ -488,7 +510,7 @@ export function placeAnimationCamera(root: Group, id: string, world: Matrix4): v
 export function previewAnimation(root: Group, tick?: number): void {
     const session = animationSession(root);
     delete session.transition;
-    const data = animationProjectData(root), primary = animationData(root);
+    const primary = animationData(root);
     if (tick === undefined && session.enabled && primary?.loopMode === 'loop' && session.playbackTick !== undefined
         && Math.floor(session.playbackTick) !== session.tick) {
         previewAnimationPlayback(root, session.playbackTick, session.playbackSeconds);
@@ -497,10 +519,7 @@ export function previewAnimation(root: Group, tick?: number): void {
     tick = Math.round(tick ?? session.tick);
     session.playbackTick = tick;
     session.playbackSeconds = tick / (primary?.tickRate ?? 20); session.playbackFinished = false;
-    const clips = primary && data ? animationLayers(data, primary) : [];
-    const layers = clips.map(clip => ({ clip, ...animationLayerPlayback(primary!, clip, tick) })).filter(frame => frame.tick !== undefined);
-    const timed = clips.some(clip => primary!.layerTimings?.some(timing => timing.id === (clip.id ?? 'default')));
-    applyPreview(root, tick, primary ? [{ clip: primary, tick: timed ? animationPlayback(primary, tick).tick : tick }, ...layers] : undefined);
+    applyPreview(root, tick, previewLayers(root, tick));
 }
 
 export function previewAnimationPlayback(root: Group, elapsed: number, seconds?: number): boolean {
@@ -644,7 +663,10 @@ export function recordAnimationTransform(root: Group, before?: AnimationSnapshot
         // shortcut: a swap while a layer clip plays bakes that layer's offset into the key; pass the pose from before the swap to separate them.
         const swapped = unchanged && (node.properties?.name !== oldProperties?.name || node.properties?.displayType !== oldProperties?.displayType);
         if (unchanged && !textureChanged && !propertiesChanged && !pivotChanged && !forced.has(id)) continue;
-        const previousLocal = oldTrack ? sampleTrack(oldTrack.keys, oldTick, data.tickRate, keyTransform(matrix(old)), pivotKey(before.base.get(id) ?? old)) : localValue.fromArray(old.matrix);
+        // A layer that keys this part adds only its change since its first key once this clip keys the part too (evaluateAnimation), so a new
+        // track starts from that first key rather than the rest pose; otherwise keying the part would shift the layer's motion at every tick.
+        const layerStart = oldTrack ? undefined : playingLayerStart(root, id, old, before.base.get(id));
+        const previousLocal = oldTrack ? sampleTrack(oldTrack.keys, oldTick, data.tickRate, keyTransform(matrix(old)), pivotKey(before.base.get(id) ?? old)) : layerStart ?? localValue.fromArray(old.matrix);
         // Compare against the displayed local, which includes playing layers, so a layer's pose is never baked into this clip.
         expected.copy(previousLocal);
         if (previous && !swapped) try { expected.copy(relative(new Matrix4().fromArray(previous.matrix), before.pose.get(node.parent), true)); } catch { /* singular parent: use the clip sample */ }
@@ -664,6 +686,8 @@ export function recordAnimationTransform(root: Group, before?: AnimationSnapshot
         const changedChannels = channels ?? (forced.has(id) || pivotChanged ? animationChannels : animationChannels.filter(channel =>
             [0, 1, 2].some(axis => Math.abs(channelValue(transform, channel, axis) - channelValue(previousTransform, channel, axis)) > 1e-5)));
         if (!channels && !changedChannels.length && !close(value, previousLocal)) changedChannels.push(...animationChannels);
+        // Every channel, so the channels this key leaves out keep showing the layer as well.
+        if (layerStart && first) track.keys.push({ tick: 0, transform: keyTransform(layerStart) });
         putKey(track, session.tick, value, matrix(old), changedChannels);
         if (changedChannels.includes('rotation')) {
             const previousAngles = oldTrack ? sampleChannelValues(oldTrack.keys, 'rotation', oldTick, data.tickRate) : [0, 1, 2].map(axis => channelValue(previousTransform, 'rotation', axis));
@@ -715,6 +739,16 @@ export function recordAnimationTransform(root: Group, before?: AnimationSnapshot
     }
     root.userData.animation = project;
     window.dispatchEvent(new Event('pde:animation-changed'));
+}
+
+/** The first key, as evaluateAnimation samples it, of the lowest layer playing at the current tick that keys `id`. */
+function playingLayerStart(root: Group, id: string, node: PoseNode, base?: PoseNode): Matrix4 | undefined {
+    // shortcut: a layer playing now but stopped at other ticks shows this start there instead of the rest pose; key those ticks if that matters.
+    for (const { clip } of previewLayers(root, animationSession(root).tick)?.slice(1) ?? []) {
+        const track = clip.excludedNodes?.includes(id) ? undefined : clip.tracks.find(entry => entry.id === id);
+        if (track?.keys.length) return sampleTrack(track.keys, track.keys[0].tick, clip.tickRate, keyTransform(matrix(node)), pivotKey(base ?? node));
+    }
+    return undefined;
 }
 
 // The fitting offset belongs to the new model only: the old model keeps its path into the key,
@@ -904,7 +938,7 @@ export function rebaseAnimationStructure(root: Group, before?: AnimationSnapshot
 function animationBakeTicks(clip: AnimationClip): number[] {
     const { tracks } = clip;
     const ticks = [...new Set([0, ...tracks.flatMap(track => track.keys.map(key => key.tick))])].sort((a, b) => a - b);
-    if (!tracks.some(track => track.keys.some(key => key.channels || key.values || key.curves || key.pre))) return ticks;
+    if (!tracks.some(track => track.keys.some(keyUsesChannels))) return ticks;
     const end = Math.max(clip.endTick ?? 0, ticks[ticks.length - 1]);
     // shortcut: procedural hierarchy conversion bakes whole ticks, stream the bake before allowing more than 100,000 frames.
     if (end > 100_000) throw new Error('계층 변환에 필요한 애니메이션이 100,000틱을 초과합니다. 클립을 나눈 뒤 다시 시도해 주세요.');
@@ -936,7 +970,8 @@ export function simplifyBakedKeys(track: AnimationTrack, sources: AnimationTrack
         };
         // An eased or stepped source segment keeps its curve instead of extra keys.
         const curves = [undefined, ...new Set(sources.flatMap(source => source.keys.filter(key => key.tick === keys[end].tick)
-            .flatMap(key => [key.curve, ...Object.values(key.curves ?? {})])).filter(curve => curve !== undefined))];
+            // Bezier handles follow the neighbor keys, which differ in the simplified track, so a span is never fitted as one.
+            .flatMap(key => [key.curve, ...Object.values(key.curves ?? {})])).filter(curve => curve !== undefined && curve !== 'bezier'))];
         const fit = curves.findIndex(curve => worst(start, end, curve) < 0);
         if (fit > 0) keys[end].curve = curves[fit];
         else if (fit < 0) for (const parts = [[start, end]]; parts.length;) {
@@ -1014,6 +1049,8 @@ export function importAnimation(root: Group, value: AnimationData | undefined, m
                 ?? (clip === source && (legacy || compatible(destination, clip)) ? destination : undefined);
             if (target) {
                 target.tracks.push(...clip.tracks);
+                if (clip.particles?.length) target.particles = [...target.particles ?? [], ...clip.particles];
+                if (clip.sounds?.length) target.sounds = [...target.sounds ?? [], ...clip.sounds];
                 if (clip.excludedNodes?.length) target.excludedNodes = [...new Set([...(target.excludedNodes ?? []), ...clip.excludedNodes])];
                 ids.set(clip.id ?? 'default', target.id ?? 'default');
                 continue;
