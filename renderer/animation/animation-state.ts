@@ -24,6 +24,16 @@ type AnimationSession = { enabled: boolean; tick: number; base: AnimationPose; l
     playbackSeconds?: number; playbackFinished?: boolean; transition?: { from: AnimationPose; duration: number }; meshPreview?: AnimationMeshPreview };
 export type AnimationSnapshot = { data?: AnimationData; base: AnimationPose; local: AnimationPose; pose: AnimationPose };
 
+/** Replaces the pose the preview shows at a timeline tick; the shared-tick preview sets it. */
+export type AnimationPoseFilter = (root: Group, pose: AnimationPose, tick: number) => AnimationPose;
+let poseFilter: AnimationPoseFilter | undefined;
+/** Sets the filter and returns the one it replaces. */
+export function setAnimationPoseFilter(filter?: AnimationPoseFilter): AnimationPoseFilter | undefined {
+    const previous = poseFilter;
+    poseFilter = filter;
+    return previous;
+}
+
 export function animationProjectData(root: Group): AnimationData | undefined { return root.userData.animation; }
 export function animationData(root: Group): AnimationClip | undefined {
     const data = animationProjectData(root);
@@ -414,7 +424,7 @@ function applyPreview(root: Group, tick: number, layers?: Array<{ clip: Animatio
     if (!Number.isFinite(tick) || !Number.isSafeInteger(nextTick)) throw new Error('잘못된 애니메이션 시간입니다.');
     if (nextTick !== session.tick) window.dispatchEvent(new Event('pde:before-animation-preview'));
     const clip = animationData(root);
-    const groupOnly = !session.transition && !hasPendingAnimationProperties(root) && !hasRigSkin(root) && (layers ?? (clip ? [{ clip, tick }] : [])).every(({ clip, tick }) =>
+    const groupOnly = !poseFilter && !session.transition && !hasPendingAnimationProperties(root) && !hasRigSkin(root) && (layers ?? (clip ? [{ clip, tick }] : [])).every(({ clip, tick }) =>
         clip.tracks.every(track => track.type !== 'object' || !track.keys.length || clip.excludedNodes?.includes(track.id)
             || isUnchangedObjectTrack(track, tick, session.local.get(track.id))));
     const display = previewDisplay(root), ik = display.ik;
@@ -444,6 +454,7 @@ function applyPreview(root: Group, tick: number, layers?: Array<{ clip: Animatio
         return;
     }
     let pose = evaluateAnimation(session.local, animationData(root), session.tick, session.base, layers, display);
+    if (poseFilter && !session.transition) pose = poseFilter(root, pose, session.tick);
     if (session.transition) {
         const amount = Math.min(1, elapsed / session.transition.duration);
         pose = new Map([...pose].map(([id, node]) => {

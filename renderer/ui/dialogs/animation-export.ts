@@ -204,6 +204,12 @@ save.onclick = async () => {
   }
 };
 
+/** The shared-tick error (blocks) the next export uses; 0 when it is off. Only the custom quality keeps one. */
+export function exportPoseError(): number {
+  const options = projectDetails()?.animationExport ?? stored;
+  return options.quality === '0' && options.merge === true && typeof options.poseError === 'string' && validError(options.poseError) ? Number(options.poseError) : 0;
+}
+
 export function openAnimationExport(): void {
   if (dialog.open) return;
   nameInput.value = projectDetails()?.datapackName || projectName();

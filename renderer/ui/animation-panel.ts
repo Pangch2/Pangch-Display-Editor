@@ -14,6 +14,8 @@ import { handleTypes, type HandleType } from '../animation/animation-handles';
 import { mirrorAnimationKey, mirrorName, pairMirrorParts, type MirrorAxis } from '../animation/animation-mirror';
 import { insertCurvePoint, moveCurveControl, removeCurvePoint, toBezierCurve, type CurveTarget } from '../animation/animation-curve';
 import { initAnimationClipControls } from './animation-clips';
+import { setSharedTickPreview } from '../animation/animation-shared-tick-preview';
+import { exportPoseError } from './dialogs/animation-export';
 import { renderAnimationLayerRow } from './animation-layer-timeline';
 import { initAnimationParticleEditor } from './animation-particle-timeline';
 import { initAnimationSoundEditor } from './animation-sound-timeline';
@@ -316,6 +318,15 @@ const clipControls = initAnimationClipControls(() => selectionIds, action => edi
     });
 });
 header.querySelector('.animation-controls')!.prepend(clipControls.element);
+const sharedTickInput = clipControls.element.querySelector<HTMLInputElement>('#animation-shared-tick-preview')!;
+sharedTickInput.onchange = () => {
+    const enabled = sharedTickInput.checked;
+    void enqueue(async () => {
+        if (!await settle()) return;
+        setSharedTickPreview(enabled ? exportPoseError : undefined);
+        previewAnimation(root); changed(false);
+    });
+};
 
 function editChannel(): GraphChannel { return channelSelect.value.split(':')[0] as GraphChannel; }
 function visibleKeys(track: AnimationTrack): AnimationKey[] { return channelKeys(track.keys, editChannel()); }

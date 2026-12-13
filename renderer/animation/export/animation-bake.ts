@@ -1,7 +1,7 @@
 import { Box3, Matrix4, Quaternion, Vector3, type Group } from 'three/webgpu';
 import { activeAnimation, animationClips, animationTimelineEnd, minecraftTransformParts, sampleTrack, ticksPerSecond, transformMatrix, type AnimationClip, type AnimationTransform } from '../animation-data';
 import type { DisplayTransformParts } from '../display-transformation';
-import { animationProjectData, animationSession, previewAnimation, selectAnimationClip, setAnimationEnabled } from '../animation-state';
+import { animationProjectData, animationSession, previewAnimation, selectAnimationClip, setAnimationEnabled, setAnimationPoseFilter } from '../animation-state';
 import { flushProjectEdits } from '../../save/pending-edits';
 import { generateSummonCommands, summonPassengerEntities, type Compound } from '../../export/summon-command';
 import { quoteSnbt, snbtNumber, SnbtLiteral, stringifySnbt, type SnbtValue } from '../../export/snbt';
@@ -167,12 +167,12 @@ export function bakePart(samples: BakedSample[], ticks: number[], dirtyKeys: str
     return bakePrepared(preparePart(samples, ticks, dirtyKeys, swaps), breaks, quality).entries;
 }
 
-type PreparedPart = { samples: BakedSample[]; ticks: number[]; snap: boolean[]; forced: boolean[]; base: Map<number, BakedEntry>;
+export type PreparedPart = { samples: BakedSample[]; ticks: number[]; snap: boolean[]; forced: boolean[]; base: Map<number, BakedEntry>;
     linear: (from: number, to: number) => boolean; matrices: (number[] | undefined)[] };
-type BakeStep = { index: number; to: number; snap?: boolean };
+export type BakeStep = { index: number; to: number; snap?: boolean };
 
 /** The part of bakePart that does not depend on breaks or quality, so the restart passes of bakeAnimation share it. */
-function preparePart(samples: BakedSample[], ticks: number[], dirtyKeys: string[], swaps: boolean): PreparedPart {
+export function preparePart(samples: BakedSample[], ticks: number[], dirtyKeys: string[], swaps: boolean): PreparedPart {
     const entries = new Map<number, BakedEntry>();
     const entry = (index: number) => {
         let value = entries.get(ticks[index]);
@@ -260,7 +260,7 @@ function preparePart(samples: BakedSample[], ticks: number[], dirtyKeys: string[
 }
 
 /** sampleTrack between two keys at 0 and 1, for 0 < amount < 1: the same lerps, slerps and compose, set up once per pair. */
-function chord(a: AnimationTransform, b: AnimationTransform): (amount: number) => number[] {
+export function chord(a: AnimationTransform, b: AnimationTransform): (amount: number) => number[] {
     const from = minecraftTransformParts(a), to = minecraftTransformParts(b);
     const translation = [new Vector3().fromArray(from.translation), new Vector3().fromArray(to.translation), new Vector3()];
     const scale = [new Vector3().fromArray(from.scale), new Vector3().fromArray(to.scale), new Vector3()];
@@ -360,7 +360,7 @@ function cornersWithin(a: ArrayLike<number>, b: ArrayLike<number>, { min, max }:
  * From each shared tick it takes the furthest sample every part can reach in one straight move, or rest through, within `limit` blocks.
  * `shown` is the sample a part displays: a part resting within the limit keeps showing an older one.
  */
-async function sharedSteps(prepared: PreparedPart[], limit: number, pause: () => Promise<void>): Promise<BakeStep[][]> {
+export async function sharedSteps(prepared: PreparedPart[], limit: number, pause: () => Promise<void>): Promise<BakeStep[][]> {
     const { ticks } = prepared[0], last = ticks.length - 1, sampleAt = new Map(ticks.map((tick, index) => [tick, index]));
     // Written changes keep their samples, and a move resumes on the sample after a snap.
     const fixed = new Set([last]);
@@ -440,6 +440,16 @@ export function quantizeSamples(parts: BakedSample[][], ticks: number[], step: n
     return { parts: parts.map(list => kept.map(index => list[index])), ticks: kept.map(index => ticks[index]) };
 }
 
+/** [editor tick, game tick] a clip is sampled at: slower clips per editor tick, stretched; faster ones per game tick. */
+export function* clipSampleTicks(rate: number, end: number): Generator<[number, number]> {
+    let last = -1;
+    for (let position = 0, done = false; !done; position += Math.max(1, rate / ticksPerSecond)) {
+        const editorTick = Math.min(end, Math.round(position)), gameTick = Math.round(editorTick * ticksPerSecond / rate);
+        done = editorTick >= end;
+        if (gameTick > last) yield [editorTick, last = gameTick];
+    }
+}
+
 /**
  * Plays every clip through the editor preview and turns what the summon exporter sees at each tick into per-passenger entries.
  * `summon` is taken at tick 0 of the first clip, whatever tick the editor shows, so passenger indices match the baked entries.
@@ -460,15 +470,13 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
         signal?.throwIfAborted();
     };
     if (!wasEnabled) setAnimationEnabled(root, true);
+    // The shared-tick preview would bake its own approximation in.
+    const filter = setAnimationPoseFilter();
     try {
         for (const clip of animationClips(data)) {
             selectAnimationClip(root, clip.id ?? 'default');
-            const rate = clip.tickRate ?? ticksPerSecond, end = animationTimelineEnd(data, clip), ticks: number[] = [], parts: BakedSample[][] = [];
-            // Slower clips are sampled per editor tick and stretched; faster ones are sampled per game tick.
-            for (let position = 0, done = false; !done; position += Math.max(1, rate / ticksPerSecond)) {
-                const editorTick = Math.min(end, Math.round(position)), gameTick = Math.round(editorTick * ticksPerSecond / rate);
-                done = editorTick >= end;
-                if (ticks.length && gameTick <= ticks[ticks.length - 1]) continue;
+            const ticks: number[] = [], parts: BakedSample[][] = [];
+            for (const [editorTick, gameTick] of clipSampleTicks(clip.tickRate ?? ticksPerSecond, animationTimelineEnd(data, clip))) {
                 previewAnimation(root, editorTick);
                 // Replacement models and head textures load asynchronously.
                 await flushProjectEdits();
@@ -484,6 +492,7 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
         }
     } finally {
         selectAnimationClip(root, active);
+        setAnimationPoseFilter(filter);
         previewAnimation(root, tick);
         if (!wasEnabled) setAnimationEnabled(root, false);
         await flushProjectEdits();
