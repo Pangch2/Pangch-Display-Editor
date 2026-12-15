@@ -41,16 +41,19 @@ class LayerMesh {
         if (this.count >= this.capacity) this.grow(this.count + 1);
         // ARGB.colorFromFloat stores 8-bit channels; the shader multiplies in sRGB, three.js in linear.
         linear.setRGB(channel(r), channel(g), channel(b)).convertSRGBToLinear();
-        const { x: qx, y: qy, z: qz, w: qw } = rotation, a = channel(alpha);
-        corners.forEach(([nx, ny, cornerU, cornerV], corner) => {
+        const { x: qx, y: qy, z: qz, w: qw } = rotation, a = channel(alpha), { positions, uvs, colors } = this;
+        // Written in place: thousands of quads a frame would otherwise allocate arrays per vertex.
+        for (let corner = 0; corner < 4; corner++) {
+            const [nx, ny, cornerU, cornerV] = corners[corner];
             // Vector3f(nx, ny, 0).rotate(rotation).mul(scale).add(x, y, z)
             const tx = 2 * (qy * 0 - qz * ny), ty = 2 * (qz * nx - qx * 0), tz = 2 * (qx * ny - qy * nx);
-            const vertex = this.count * 4 + corner;
-            this.positions.set([x + (nx + qw * tx + qy * tz - qz * ty) * scale, y + (ny + qw * ty + qz * tx - qx * tz) * scale,
-                z + (0 + qw * tz + qx * ty - qy * tx) * scale], vertex * 3);
-            this.uvs.set([cornerU ? u1 : u0, cornerV ? v1 : v0], vertex * 2);
-            this.colors.set([linear.r, linear.g, linear.b, a], vertex * 4);
-        });
+            const vertex = this.count * 4 + corner, p = vertex * 3, t = vertex * 2, c = vertex * 4;
+            positions[p] = x + (nx + qw * tx + qy * tz - qz * ty) * scale;
+            positions[p + 1] = y + (ny + qw * ty + qz * tx - qx * tz) * scale;
+            positions[p + 2] = z + (0 + qw * tz + qx * ty - qy * tx) * scale;
+            uvs[t] = cornerU ? u1 : u0; uvs[t + 1] = cornerV ? v1 : v0;
+            colors[c] = linear.r; colors[c + 1] = linear.g; colors[c + 2] = linear.b; colors[c + 3] = a;
+        }
         this.count++;
     }
     finish(): void {

@@ -10,10 +10,11 @@ const lineLimit = 2_000_000;
 // Strings only, so the loot table's JSON decodes to the same item (JSON cannot type a profile id's int array).
 const plain = (value: SnbtValue): boolean => typeof value === 'string' || (Array.isArray(value) ? value.every(plain)
     : typeof value === 'object' && !(value instanceof SnbtLiteral) && Object.values(value).every(plain));
-/** A player head item as a loot entry, when nothing but its profile is set. */
-function headLoot(item: Compound): object | undefined {
+type HeadLoot = { type: 'item'; name: string; modifier?: object };
+/** An item as a loot entry, when nothing but a player head's profile is set (26.3 Item.CODEC refuses air). */
+function headLoot(item: Compound): HeadLoot | undefined {
     const { id, count, components, ...rest } = item;
-    if (Object.keys(rest).length || (count !== undefined && snbtNumber(count) !== 1)) return undefined;
+    if (Object.keys(rest).length || (count !== undefined && snbtNumber(count) !== 1) || /^(minecraft:)?air$/.test(String(id))) return undefined;
     if (components === undefined) return { type: 'item', name: String(id) };
     if (!plain(components) || Object.keys(components).some(key => !/^(minecraft:)?profile$/.test(key))) return undefined;
     return { type: 'item', name: String(id), modifier: { type: 'set_components', components } };
@@ -59,7 +60,8 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     let swaps = false;
     // Heads keeping their item are emptied before a run's write, so its whole-entity save and load skip the item codec, and get it back
     // from ns:head after it (measured on a 26.3 server, 49 roots of 133 parts with 107 heads: 24% less tick time).
-    const heads = new Map<number, object>();
+    // Plain items (no components) ride along in the runs heads empty; with loot {} emptying, 26 more there took 3% more off that tick.
+    const heads = new Map<number, HeadLoot>();
     for (const [part, item] of baked.heads ?? []) {
         const loot = headLoot(item);
         if (loot && rank.has(part) && !swapping.has(part)) heads.set(rank.get(part)!, loot);
@@ -68,7 +70,7 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     // Emptying and refilling are two more lines over every passenger (~0.3 µs each) against ~9 µs saved per head written.
     // shortcut: both costs come from one 26.3 benchmark of that model; measure again to tune the 15.
     const looted = (count: number) => count > 0 && (baked.passengers === undefined || count * 15 >= baked.passengers);
-    let looting = false;
+    let looting = false, tagging = false;
 
     // The commands applying one entry to its passenger, and its merged keys. The type swap comes last: it kills the old entity.
     // durations: the interpolation_duration each part was last sent in this clip. The entity saves it, so it is not sent again.
@@ -148,9 +150,15 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
                     let to = from + 1, length = head.length + values[from].length + 1;
                     while (to < values.length && length + values[to].length + 1 <= lineLimit) length += values[to++].length + 1;
                     const select = `execute ${riders} if score @s ${ns}.i matches ${run[from][0]}..${run[to - 1][0]}`;
-                    const swap = looted(run.slice(from, to).filter(([at]) => heads.has(at)).length) ? `${select} if entity @s[tag=${ns}.h] run` : '';
-                    looting ||= !!swap;
-                    show.push(head + values.slice(from, to).reverse().join(',') + ']', ...swap ? [`${swap} item replace entity @s contents with air`] : [],
+                    // Only items with components count; a plain item saves too little to pay for the two lines, so it only rides along.
+                    const refill = looted(run.slice(from, to).filter(([at]) => heads.get(at)?.modifier).length);
+                    // ns.h only picks loot entries out of a mixed list; untagged parts also skip the Tags field in every write's save and load
+                    // (that model, every entry looted: 7% less tick time).
+                    const mixed = refill && run.slice(from, to).some(([at]) => !heads.has(at));
+                    const swap = !refill ? '' : mixed ? `${select} if entity @s[tag=${ns}.h] run` : `${select} run`;
+                    looting ||= refill; tagging ||= mixed;
+                    // loot with count 1 and no drops empties the slot, skipping item replace's slot-range lookup.
+                    show.push(head + values.slice(from, to).reverse().join(',') + ']', ...swap ? [`${swap} loot replace entity @s contents 1 loot {}`] : [],
                         `${select} run function ${ns}:zz/take_${lone ? 't' : 'm'}`, ...swap ? [`${swap} loot replace entity @s contents loot ${ns}:head`] : []);
                     from = to;
                 }
@@ -177,7 +185,9 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     // Slot k is slot k % 8 of page k / 8; pages go to the lanes in turn, so 16 lanes keep 1,024 roots parsed.
     const lanes = 16, slots = 8, empty = '00000000-0000-0000-0000-000000000000';
     const laneIds = Array.from({ length: lanes }, (_, lane) => lane), slotIds = Array.from({ length: slots }, (_, slot) => slot);
-    fn('load', [...['t', 'c', 'i', 'v', 'm', 's'].map(id => `scoreboard objectives add ${ns}.${id} dummy`), `scoreboard players set #256 ${ns}.m 256`,
+    // A cutscene camera steps as clip n + the index of the clip it films (k<clip>), next to the clips.
+    const n = baked.clips.length, cameras = baked.clips.flatMap((clip, index) => clip.camera ? [index] : []);
+    fn('load', [...['t', 'c', 'i', 'v', 'm', 's', ...cameras.length ? ['k', 'g'] : []].map(id => `scoreboard objectives add ${ns}.${id} dummy`), `scoreboard players set #256 ${ns}.m 256`,
         `scoreboard players set #8 ${ns}.m ${slots}`, `scoreboard players set #lanes ${ns}.m ${lanes}`,
         // #n: slots handed out, #live: roots holding one, #c: the next page to sweep. They describe the pages in storage, so a reload keeps them.
         ...['#n', '#live', '#c'].map(name => `scoreboard players add ${name} ${ns}.m 0`),
@@ -215,7 +225,9 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     fn('zz/page', [`$data modify storage ${rt} g$(l) append value {${slotIds.map(slot => `a${slot}:"${empty}"`).join(',')}}`]);
     fn('zz/put', [`$data modify storage ${rt} g$(l)[$(g)].a$(s) set value "$(u)"`]);
     // Freeing slot #k; with no root left the pages go, so an idle tick only checks the lanes.
-    fn('zz/leave', [`scoreboard players operation #k ${ns}.m = @s ${ns}.s`, `scoreboard players reset @s ${ns}.s`, `function ${ns}:zz/release`]);
+    // A camera leaving (its clip ended, or the pack changed) sends its viewer back; it is killed last, as killing drops its scores.
+    fn('zz/leave', [`scoreboard players operation #k ${ns}.m = @s ${ns}.s`, `scoreboard players reset @s ${ns}.s`, `function ${ns}:zz/release`,
+        ...cameras.length ? [`execute if entity @s[tag=${ns}.cam] run function ${ns}:zz/cut`] : []]);
     fn('zz/release', [`function ${ns}:zz/locate`, `function ${ns}:zz/clear with storage ${rt} x`, `data modify storage ${rt} o append value 0`,
         `execute store result storage ${rt} o[-1] int 1 run scoreboard players get #k ${ns}.m`, `scoreboard players remove #live ${ns}.m 1`,
         `execute if score #live ${ns}.m matches ..0 run function ${ns}:zz/reset`]);
@@ -231,10 +243,11 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     fn('zz/check', slotIds.map(slot => `$execute unless entity $(a${slot}) unless score $(a${slot}) ${ns}.s matches 0.. run function ${ns}:zz/drop {i:${slot}}`));
     fn('zz/drop', [`$scoreboard players set #k ${ns}.m $(i)`, `scoreboard players operation #k ${ns}.m += #base ${ns}.m`, `function ${ns}:zz/release`]);
     // One clip tick of a playing root (c: its clip, -1 when stopped).
-    const clips = baked.clips.map((_, index) => index);
-    if (clips.length > 8) tree('zz/clip', `${ns}.c`, clips, index => `${ns}:c${index}/d`);
+    const clips = [...baked.clips.keys(), ...cameras.map(index => n + index)];
+    const clipFunction = (index: number) => index < n ? `${ns}:c${index}/d` : `${ns}:k${index - n}`;
+    if (clips.length > 8) tree('zz/clip', `${ns}.c`, clips, clipFunction);
     fn('zz/step', [`execute unless score @s ${ns}.v = #v ${ns}.v run function ${ns}:zz/stop`, `scoreboard players add @s ${ns}.t 1`,
-        ...clips.length > 8 ? [`function ${ns}:zz/clip`] : clips.map(index => `execute if score @s ${ns}.c matches ${index} run function ${ns}:c${index}/d`),
+        ...clips.length > 8 ? [`function ${ns}:zz/clip`] : clips.map(index => `execute if score @s ${ns}.c matches ${index} run function ${clipFunction(index)}`),
         `execute unless score @s ${ns}.c matches 0.. run function ${ns}:zz/leave`]);
     // A run's passengers come in rank order, so each takes the next entry.
     // shortcut: a part removed alone during playback shifts the rest of its run, re-summon the model to recover.
@@ -263,9 +276,9 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     fn('zz/join', [`$data modify storage ${rt} u.u set value "${bytes.map(index => `$(h${index})${[3, 5, 7, 9].includes(index) ? '-' : ''}`).join('')}"`]);
     // Parts are found by summon order, so they are numbered before anything is replaced: #p counts the passengers,
     // #h is the next animated passenger's place and #r its rank.
-    // The heads a run empties and refills carry ns.h, given by rank once numbered.
+    // Loot entries carry ns.h, given by rank once numbered, only when some list mixes them with other entries.
     const spans: [number, number][] = [];
-    if (looting) for (const at of headRanks) { const last = spans[spans.length - 1]; if (last?.[1] === at - 1) last[1] = at; else spans.push([at, at]); }
+    if (tagging) for (const at of headRanks) { const last = spans[spans.length - 1]; if (last?.[1] === at - 1) last[1] = at; else spans.push([at, at]); }
     fn('zz/init', [`execute ${riders} run scoreboard players reset @s ${ns}.i`, ...looting ? [`execute ${riders} run tag @s remove ${ns}.h`] : [],
         `scoreboard players set #p ${ns}.i 0`, `scoreboard players set #r ${ns}.i 0`,
         `data modify storage ${rt} n set from storage ${anim} a`, `execute store result score #h ${ns}.i run data get storage ${rt} n[-1]`,
@@ -298,6 +311,57 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     fn('zz/add', [`function ${ns}:zz/uuid`, `function ${ns}:zz/claim`, `data modify storage ${rt} x.u set from storage ${rt} u.u`, `function ${ns}:zz/put with storage ${rt} x`,
         `scoreboard players operation @s ${ns}.s = #k ${ns}.m`, `scoreboard players add #live ${ns}.m 1`,
         `execute if score #live ${ns}.m matches 1 run schedule function ${ns}:zz/sweep 20t`]);
+    // cutscene/<clip> plays the clip and puts the player nearest the command (@p) in spectator mode, watching an empty item_display
+    // (the camera) that a tp moves along the camera's path each tick; teleport_duration lets the client glide between ticks.
+    // The camera steps in a slot like a root (k<clip>, its tick in .t). At its end the player gets back its place and game mode.
+    // shortcut: a viewer offline at the end stays a spectator holding its .k score, so cutscenes skip it; reset .k by hand for now.
+    // shortcut: the client ignores the spectate when the camera starts outside the viewer's entity tracking range (~160 blocks).
+    const view = (value: number) => Math.round(value * 1e4);
+    const angle = (value: number) => Math.round(value * 1e3) / 1e3;
+    const offset = (value: number) => value ? `~${value / 1e4}` : '~';
+    for (const index of cameras) {
+        const views = baked.clips[index].camera!, end = views.length - 1;
+        const ticks = Array.from({ length: end + 1 }, (_, tick) => tick).filter(tick => tick === end || tick > 0
+            && ([0, 1, 2].some(axis => view(views[tick][axis]) !== view(views[tick - 1][axis])) || [3, 4].some(axis => angle(views[tick][axis]) !== angle(views[tick - 1][axis]))));
+        for (const tick of ticks) {
+            const [x, y, z, yaw, pitch] = views[tick], last = views[Math.max(0, tick - 1)];
+            const moved = [x, y, z].map((value, axis) => offset(view(value) - view(last[axis])));
+            const turned = angle(yaw) !== angle(last[3]) || angle(pitch) !== angle(last[4]);
+            fn(`k${index}/${tick}`, [...moved.some(part => part !== '~') || turned ? [`execute at @s run tp @s ${moved.join(' ')} ${angle(yaw)} ${angle(pitch)}`] : [],
+                ...tick === end ? [`function ${ns}:zz/stop`] : []]);
+        }
+        tree(`k${index}/d`, `${ns}.t`, ticks, tick => `${ns}:k${index}/${tick}`);
+        fn(`k${index}`, [`function ${ns}:zz/hold`, `function ${ns}:k${index}/d`]);
+        const [x, y, z, yaw, pitch] = views[0], at = [x, y, z].map(value => offset(view(value))).join(' ');
+        fn(`zz/q${index}`, [`execute as @p unless score @s ${ns}.k matches 1.. run function ${ns}:zz/view`, `execute unless entity @a[tag=${ns}.w] run return 0`,
+            `function ${ns}:zz/p${index}`, `scoreboard players set #q ${ns}.m ${n + index}`,
+            `execute at @s run summon item_display ${at} {Rotation:[${angle(yaw)}f,${angle(pitch)}f],teleport_duration:1,Tags:["${ns}.cam","${ns}.new"]}`,
+            `execute at @s positioned ${at} as @n[type=item_display,tag=${ns}.new,distance=..0.01] run function ${ns}:zz/cam`]);
+        fn(`cutscene/${names[index]}`, onRoot(`zz/q${index}`));
+    }
+    if (cameras.length) {
+        // The viewer: a new id in .k, its game mode in .g, and its place in ${rt} b.v<id>.
+        fn('zz/view', [`scoreboard players add #n ${ns}.k 1`, `scoreboard players operation @s ${ns}.k = #n ${ns}.k`,
+            `execute store result score @s ${ns}.g run data get entity @s playerGameType`,
+            `execute store result storage ${rt} v.k int 1 run scoreboard players get @s ${ns}.k`,
+            ...['x', 'y', 'z'].map((axis, index) => `data modify storage ${rt} v.${axis} set from entity @s Pos[${index}]`),
+            `data modify storage ${rt} v.a set from entity @s Rotation[0]`, `data modify storage ${rt} v.b set from entity @s Rotation[1]`,
+            `data modify storage ${rt} v.d set from entity @s Dimension`, `function ${ns}:zz/keep with storage ${rt} v`,
+            'gamemode spectator', `tag @s add ${ns}.w`]);
+        fn('zz/keep', [`$data modify storage ${rt} b.v$(k) set from storage ${rt} v`]);
+        fn('zz/cam', [`tag @s remove ${ns}.new`, `scoreboard players operation @s ${ns}.k = #n ${ns}.k`, `spectate @s @a[tag=${ns}.w,limit=1]`,
+            `tag @a[tag=${ns}.w] remove ${ns}.w`, `scoreboard players operation @s ${ns}.v = #v ${ns}.v`, `function ${ns}:zz/add`,
+            `scoreboard players operation @s ${ns}.c = #q ${ns}.m`, `scoreboard players set @s ${ns}.t -1`]);
+        // Sneaking stops spectating, so the viewer is put back each tick (spectating the same entity again does nothing).
+        fn('zz/hold', [`scoreboard players operation #id ${ns}.k = @s ${ns}.k`, `execute as @a if score @s ${ns}.k = #id ${ns}.k run tag @s add ${ns}.w`,
+            `spectate @s @a[tag=${ns}.w,limit=1]`, `tag @a[tag=${ns}.w] remove ${ns}.w`]);
+        fn('zz/cut', [`scoreboard players operation #id ${ns}.k = @s ${ns}.k`, `execute as @a if score @s ${ns}.k = #id ${ns}.k run function ${ns}:zz/back`, 'kill @s']);
+        fn('zz/back', ['spectate', `execute store result storage ${rt} v.k int 1 run scoreboard players get @s ${ns}.k`, `function ${ns}:zz/home with storage ${rt} v`,
+            ...['survival', 'creative', 'adventure'].map((mode, value) => `execute if score @s ${ns}.g matches ${value} run gamemode ${mode}`),
+            `scoreboard players reset @s ${ns}.k`, `scoreboard players reset @s ${ns}.g`]);
+        fn('zz/home', [`$function ${ns}:zz/go with storage ${rt} b.v$(k)`, `$data remove storage ${rt} b.v$(k)`]);
+        fn('zz/go', ['$execute in $(d) run tp @s $(x) $(y) $(z) $(a) $(b)']);
+    }
     fn('stop', onRoot('zz/stop', ` if entity @s[tag=${ns}.on]`));
     fn('zz/stop', [`scoreboard players set @s ${ns}.c -1`, `tag @s remove ${ns}.on`]);
     fn('remove', onRoot('zz/remove'));
@@ -306,6 +370,7 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     files.set('pack.mcmeta', JSON.stringify({ pack: { description: `${ns} animation (PDE)`, min_format: dataFormat, max_format: dataFormat } }));
     files.set('README.txt', [`function ${ns}:summon — 모델 소환`, '아래 함수는 소환된 부모 엔티티로 실행합니다 (execute as <부모> run function ...).',
         ...names.map((name, index) => `function ${ns}:play/${name} — "${baked.clips[index].name}" 재생 (엔티티마다 실행한 틱부터 따로 재생)`),
+        ...cameras.map(index => `function ${ns}:cutscene/${names[index]} — "${baked.clips[index].name}" 컷씬: 재생하며 명령 위치에서 가장 가까운 플레이어(@p)가 카메라를 관전하고, 끝나면 원래 위치와 게임 모드로 돌아갑니다 (특정 플레이어: execute as <부모> at <플레이어> run ...)`),
         `function ${ns}:stop — 정지`, `function ${ns}:remove — 정지 후 제거 (재생 중인 부모는 kill 대신 이 함수로 지워 주세요)`,
         '파츠가 많은 모델을 여러 개 재생하면 게임 규칙 max_command_sequence_length 를 올려야 할 수 있습니다.',
         '타입이 바뀌는 파츠가 있는 모델은 데이터팩을 다시 내보낸 뒤 다시 소환해 주세요.'].join('\n') + '\n');

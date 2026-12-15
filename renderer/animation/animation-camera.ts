@@ -26,10 +26,15 @@ export function animationCameraObject(root: Group): string | undefined {
     return id && root.userData.objectUuidToInstance?.has(id) ? id : undefined;
 }
 
+/** Minecraft yaw and pitch (radians) of the way `quaternion` looks along -Z: yaw 0 faces +Z, pitch is positive looking down. */
+export function gameViewAngles(quaternion: Quaternion): [number, number] {
+    const forward = new Vector3(0, 0, -1).applyQuaternion(quaternion);
+    return [Math.atan2(-forward.x, forward.z), -Math.asin(Math.max(-1, Math.min(1, forward.y)))];
+}
+
 /** Turns `quaternion` into the in-game view rotation: Minecraft Camera.setRotation uses YXZ with zero roll (player /tp takes yaw and pitch only). */
 export function gameViewQuaternion(quaternion: Quaternion): Quaternion {
-    const forward = new Vector3(0, 0, -1).applyQuaternion(quaternion);
-    const yaw = Math.atan2(-forward.x, forward.z), pitch = -Math.asin(Math.max(-1, Math.min(1, forward.y)));
+    const [yaw, pitch] = gameViewAngles(quaternion);
     return quaternion.setFromEuler(new Euler(-pitch, Math.PI - yaw, 0, 'YXZ'));
 }
 

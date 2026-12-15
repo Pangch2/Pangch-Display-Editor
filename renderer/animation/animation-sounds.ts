@@ -3,19 +3,19 @@ import { animationGameTick, animationLoopPeriod, checkAnimationSound, ticksPerSe
 
 const number = (value: number) => String(Number(value.toFixed(6)));
 
-/** The /playsound command of a key for every player, run as the root (`execute at @s` puts ~ ~ ~ at the root, as the editor origin is). */
-export function animationSoundCommand(sound: AnimationSound): string {
+/** The /playsound command of a key for every player, run as the root (`execute at @s` puts ~ ~ ~ at the root, as the editor origin is); pos: where it plays from the root. */
+export function animationSoundCommand(sound: AnimationSound, pos = sound.pos): string {
     checkAnimationSound(sound);
-    return `playsound ${sound.sound} ${sound.source} @a ${sound.pos.map(value => `~${value ? number(value) : ''}`).join(' ')} `
+    return `playsound ${sound.sound} ${sound.source} @a ${pos.map(value => `~${value ? number(value) : ''}`).join(' ')} `
         + `${number(sound.volume)} ${number(sound.pitch)} ${number(sound.minVolume)}`;
 }
 
-/** Each game tick's /playsound commands of a clip. */
-export function animationSoundCommands(clip: AnimationClip): Map<number, string[]> {
+/** Each game tick's /playsound commands of a clip, each where `position` says it plays from the root. */
+export function animationSoundCommands(clip: AnimationClip, position: (sound: AnimationSound) => [number, number, number] = sound => sound.pos): Map<number, string[]> {
     const commands = new Map<number, string[]>();
     for (const sound of clip.sounds ?? []) {
         const tick = animationGameTick(sound.tick, clip.tickRate ?? ticksPerSecond);
-        commands.set(tick, [...commands.get(tick) ?? [], animationSoundCommand(sound)]);
+        commands.set(tick, [...commands.get(tick) ?? [], animationSoundCommand(sound, position(sound))]);
     }
     return commands;
 }
@@ -30,12 +30,17 @@ export function soundKeysBetween(data: AnimationData, clip: AnimationClip, from:
 }
 
 const preloaded = new Set<string>();
-/** Plays the active clip's sound keys that playback passed between two times (seconds). */
-export function playAnimationSounds(data: AnimationData | undefined, clip: AnimationClip | undefined, from: number, to: number): void {
-    if (!data || !clip?.sounds?.length || !(to > from)) return;
-    for (const { sound } of clip.sounds) if (!preloaded.has(sound)) {
+/** Starts downloading and decoding a clip's sounds (and the audio output), so its first play neither stalls nor starts late. */
+export function preloadAnimationSounds(clip: AnimationClip | undefined): void {
+    for (const { sound } of clip?.sounds ?? []) if (!preloaded.has(sound)) {
         preloaded.add(sound);
         void preloadSoundEvent(sound).catch(() => preloaded.delete(sound));
     }
-    for (const sound of soundKeysBetween(data, clip, from, to)) void playSoundCommand({ ...sound, position: sound.pos }).catch(error => console.error('Sound preview failed:', error));
+}
+/** Plays the active clip's sound keys that playback passed between two times (seconds), each where `position` says it plays from the root. */
+export function playAnimationSounds(data: AnimationData | undefined, clip: AnimationClip | undefined, from: number, to: number,
+    position: (sound: AnimationSound) => [number, number, number] = sound => sound.pos): void {
+    if (!data || !clip?.sounds?.length || !(to > from)) return;
+    preloadAnimationSounds(clip);
+    for (const sound of soundKeysBetween(data, clip, from, to)) void playSoundCommand({ ...sound, position: position(sound) }).catch(error => console.error('Sound preview failed:', error));
 }

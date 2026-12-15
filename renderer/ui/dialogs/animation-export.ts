@@ -1,6 +1,7 @@
 import { loadedObjectGroup as root } from '../../load-project/display/display-instancing';
 import { animationClips } from '../../animation/animation-data';
 import { animationProjectData } from '../../animation/animation-state';
+import { animationCameraObject } from '../../animation/animation-camera';
 import { exportAnimationDatapack } from '../../animation/export/animation-export';
 import { bakeQualities, type BakeQuality } from '../../animation/export/animation-bake';
 import { animationNamespace, clipFunctionNames } from '../../animation/export/animation-datapack';
@@ -112,7 +113,8 @@ function showFunctions(): void {
   const clips = data ? animationClips(data).map(clip => clip.name ?? '기본') : [];
   const names = clipFunctionNames(clips);
   summary.value = `네임스페이스 ${ns} · 동작 ${clips.length}개`;
-  text.value = [`function ${ns}:summon`, ...names.map((name, index) => `execute as <부모 엔티티> run function ${ns}:play/${name}   # ${clips[index]}`),
+  const cutscenes = animationCameraObject(root) ? names.map((name, index) => `execute as <부모 엔티티> run function ${ns}:cutscene/${name}   # ${clips[index]} 컷씬 (가장 가까운 플레이어가 카메라 관전)`) : [];
+  text.value = [`function ${ns}:summon`, ...names.map((name, index) => `execute as <부모 엔티티> run function ${ns}:play/${name}   # ${clips[index]}`), ...cutscenes,
     `execute as <부모 엔티티> run function ${ns}:stop`, `execute as <부모 엔티티> run function ${ns}:remove`].join('\n');
 }
 

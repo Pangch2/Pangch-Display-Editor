@@ -1,6 +1,6 @@
 import { segmentAmount } from './animation-curve';
 
-export const handleTypes = ['auto-clamped', 'auto', 'vector', 'aligned', 'free'] as const;
+export const handleTypes = ['auto-clamped', 'auto', 'catmull-rom', 'vector', 'aligned', 'free'] as const;
 export type HandleType = typeof handleTypes[number];
 /**
  * Value-space Bezier handles of one key on one channel, as in Blender's graph editor. Aligned and free handles store their
@@ -13,16 +13,23 @@ export type AxisHandles = { left: [number, number]; right: [number, number] };
 
 const stores = (type: HandleType) => type === 'aligned' || type === 'free';
 
-/** Absolute [tick, value] handles of points[index] on one axis. */
-export function axisHandles(points: HandlePoint[], index: number, handles: KeyHandles | undefined, axis: number): AxisHandles {
-    const p = points[index], previous = points[index - 1], next = points[index + 1];
+/** Absolute [tick, value] handles of points[index] on one axis; a missing neighbor is undefined. */
+export function axisHandles(points: readonly (HandlePoint | undefined)[], index: number, handles: KeyHandles | undefined, axis: number): AxisHandles {
+    const p = points[index]!, previous = points[index - 1], next = points[index + 1];
     const type = handles?.type ?? 'auto-clamped', left = handles?.left?.[axis], right = handles?.right?.[axis];
     if (stores(type) && left && right) return { left: [p.tick + left[0], p.in + left[1]], right: [p.tick + right[0], p.out + right[1]] };
     const before = previous ? p.tick - previous.tick : 0, after = next ? next.tick - p.tick : 0;
     if (type === 'vector') return {
         left: [p.tick - before / 3, p.in + (previous ? (previous.out - p.in) / 3 : 0)],
         right: [p.tick + after / 3, p.out + (next ? (next.in - p.out) / 3 : 0)] };
-    // Auto: the slope through both neighbors, flat at the first and last key. Clamped: also flat at extremes and never past a neighbor's value.
+    if (type === 'catmull-rom') {
+        // Blockbench's uniform Catmull-Rom: half the neighbors' difference per segment, whatever their spacing.
+        // A missing neighbor, or either side of a split key, repeats the key itself (THREE.SplineCurve's clamped ends).
+        const whole = p.in === p.out;
+        const into = ((next && whole ? next.in : p.in) - (previous?.out ?? p.in)) / 2, out = ((next?.in ?? p.out) - (previous && whole ? previous.out : p.out)) / 2;
+        return { left: [p.tick - before / 3, p.in - into / 3], right: [p.tick + after / 3, p.out + out / 3] };
+    }
+    // Auto: the slope through both neighbors, flat where one is missing (the ends of a clip that does not loop). Clamped: also flat at extremes and never past a neighbor's value.
     let slope = previous && next ? (next.in - previous.out) / (next.tick - previous.tick) : 0;
     if (type === 'auto-clamped' && previous && next) {
         const a = (p.in - previous.out) / before, b = (next.in - p.out) / after;

@@ -453,7 +453,7 @@ function ikOn(point: RigNull): boolean {
     return (data && sampleIk(data.tracks.find(track => track.id === point.id)?.keys ?? [], animationSession(root).tick)) ?? !point.ikOff;
 }
 
-/** Animation mode: keys the IK on or off at the current tick (held until the next IK key, no blend), keying the null where it stands. */
+/** Animation mode: keys the IK on or off at the current tick (held until the next IK key; off fades into the chain's next bone key), keying the null where it stands. */
 function keyIk(point: RigNull, on: boolean): void {
     const before = captureAnimationSnapshot(root), session = animationSession(root), base = session.local.get(point.id);
     if (!before || !session.enabled || !base) return;
@@ -502,7 +502,7 @@ function renderIk(): void {
         row.className = 'bone-ik-row';
         row.setAttribute('aria-selected', String(selectedRigNodes().includes(point.id)));
         box.type = 'checkbox'; box.dataset.rigId = point.id; box.checked = ikOn(point);
-        box.title = animating() ? '현재 틱에 IK 켜기/끄기 키 (다음 IK 키까지 유지)' : 'IK 사용';
+        box.title = animating() ? '현재 틱에 IK 켜기/끄기 키 (다음 IK 키까지 유지, 끄면 체인 본의 다음 키까지 부드럽게 넘어감)' : 'IK 사용';
         box.setAttribute('aria-label', `${point.name}: ${box.title}`);
         box.onchange = () => animating() ? keyIk(point, box.checked) : edit(() => { if (box.checked) delete point.ikOff; else point.ikOff = true; });
         pick.type = 'button'; pick.className = 'bone-ik-name'; pick.textContent = point.name; pick.title = 'IK Null 선택';

@@ -21,19 +21,20 @@ function curvePoints(curve: AnimationCurve | undefined) {
 }
 
 /** `axis` is the active one; overlay also draws the channel's other axes, normalize fits each drawn axis to the row by itself. */
-export function animationGraphLayout(track: AnimationTrack | undefined, channel: GraphChannel, axis: number, rate = 20, overlay = false, normalize = false) {
+/** `period`: the clip's clipLoopTicks when it loops, so the curves and handles match playback across the loop. */
+export function animationGraphLayout(track: AnimationTrack | undefined, channel: GraphChannel, axis: number, rate = 20, overlay = false, normalize = false, period?: number) {
     const axes = channel === 'all' || !overlay ? [axis] : [0, 1, 2];
     const firstTick = track?.keys[0]?.tick ?? 0;
     const duration = (track?.keys[track.keys.length - 1]?.tick ?? firstTick) - firstTick || 1;
     const value = (key: AnimationKey, at = axis) => channel === 'all' ? (key.tick - firstTick) / duration * 100 : keyChannelValues(key, channel, key.tick, rate)[at];
     const entries = channelKeys(track?.keys ?? [], channel);
-    const handles = channel === 'all' ? undefined : channelHandles(track?.keys ?? [], channel, rate);
+    const handles = channel === 'all' ? undefined : channelHandles(track?.keys ?? [], channel, rate, period);
     const values = axes.map(() => [] as number[]);
     entries.forEach((key, index) => {
         if (index === 0) { axes.forEach((at, slot) => values[slot].push(value(key, at))); return; }
         const previous = entries[index - 1], curve = keyCurve(key, channel);
         for (let sample = 0; sample <= 24; sample++) {
-            const sampled = channel === 'all' ? undefined : sampleChannelValues(track!.keys, channel, previous.tick + (key.tick - previous.tick) * sample / 24, rate);
+            const sampled = channel === 'all' ? undefined : sampleChannelValues(track!.keys, channel, previous.tick + (key.tick - previous.tick) * sample / 24, rate, undefined, period);
             axes.forEach((at, slot) => values[slot].push(sampled?.[at] ?? value(previous) + (value(key) - value(previous)) * curveAmount(curve, sample / 24)));
         }
         // Handles can reach beyond the sampled curve; keep them inside the row too.
@@ -48,7 +49,7 @@ export function animationGraphLayout(track: AnimationTrack | undefined, channel:
     const ranges = bounds.map(([min, max]) => !normalize || !Number.isFinite(min) ? shared : max - min > 1e-9 ? [min, max] : [min - 1, max + 1]);
     const range = (at: number) => ranges[Math.max(0, axes.indexOf(at))];
     const unitsPerPixel = (at = axis) => (range(at)[1] - range(at)[0]) / (graphHeight - 40);
-    return { channel, axis, axes, rate, minimum: range(axis)[0], maximum: range(axis)[1], value, handles, unitsPerPixel,
+    return { channel, axis, axes, rate, period, minimum: range(axis)[0], maximum: range(axis)[1], value, handles, unitsPerPixel,
         y: (value: number, at = axis) => graphHeight - 20 - (value - range(at)[0]) / unitsPerPixel(at) };
 }
 
@@ -86,7 +87,7 @@ export function renderAnimationGraph(lane: HTMLElement, track: AnimationTrack, p
             for (let i = 1; i <= samples; i++) {
                 const t = i / samples, amount = curveAmount(interpolation, t);
                 const value = layout.channel === 'all' ? layout.value(previous) + (layout.value(key) - layout.value(previous)) * amount
-                    : sampleChannelValues(track.keys, layout.channel, previous.tick + (key.tick - previous.tick) * t, layout.rate)[axis];
+                    : sampleChannelValues(track.keys, layout.channel, previous.tick + (key.tick - previous.tick) * t, layout.rate, undefined, layout.period)[axis];
                 d += ` L${x1 + (x2 - x1) * t} ${layout.y(value, axis)}`;
             }
             path(d, `animation-graph-curve axis-${axis}${active ? ' active' : ''}`);
@@ -152,7 +153,7 @@ export function renderAnimationGraph(lane: HTMLElement, track: AnimationTrack, p
                 Object.assign(button.dataset, { tick: String(key.tick), axis: String(axis), valueSide: side });
                 button.style.left = `${x}px`; button.style.top = `${top}px`;
                 button.setAttribute('aria-label', `${key.tick}틱 ${axisNames[axis]} ${side === 'left' ? '들어오는' : '나가는'} 베지어 핸들`);
-                button.title = '드래그: 핸들 이동 (자동 핸들은 정렬, 벡터 핸들은 자유로 바뀝니다) · ↑↓: 값 조절';
+                button.title = '드래그: 핸들 이동 (자동·Catmull-Rom 핸들은 정렬, 벡터 핸들은 자유로 바뀝니다) · ↑↓: 값 조절';
                 button.onpointerdown = event => actions.beginHandleDrag(event, key, axis, side);
                 button.onkeydown = event => {
                     if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;

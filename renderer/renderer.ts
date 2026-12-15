@@ -772,7 +772,7 @@ function animate(): void {
         }
         lockAnimationCameraControls(loadedObjectGroup);
         updateCameraDirection(loadedObjectGroup);
-        updateAnimationParticles(loadedObjectGroup, camera);
+        updateAnimationParticles(loadedObjectGroup, camera, renderer);
         updateSoundListener(camera);
         const renderStartMs = performance.now();
         beginRigJointPreview(loadedObjectGroup);

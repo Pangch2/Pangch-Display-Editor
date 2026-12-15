@@ -21,7 +21,7 @@ export type AnimationKey = { tick: number; transform: AnimationTransform; curve?
     channels?: AnimationChannel[]; curves?: Partial<Record<AnimationChannel, AnimationCurve>>;
     values?: Partial<Record<AnimationChannel, AnimationVector>>; pre?: Partial<Record<AnimationChannel, AnimationVector>>;
     handles?: Partial<Record<AnimationChannel, KeyHandles>>;
-    /** Null tracks: IK on or off from this key until the next key that sets it (no blend); before the first, the null's own setting. */
+    /** Null tracks: IK on or off from this key until the next key that sets it; switching off fades out until the chain bones' next key; before the first, the null's own setting. */
     ik?: boolean };
 // Item name of the camera object's default model, drawn from the lucide camera glyph (pbde/camera-item-assets.ts).
 export const animationCameraItem = 'pde:camera';
@@ -43,13 +43,14 @@ function lastLayerStart(timing: AnimationLayerTiming, index = timing.starts.leng
     const start = timing.starts[index], end = timing.ends?.[index];
     return timing.interval === undefined || end === undefined ? start : start + Math.floor((end - start) / timing.interval) * timing.interval;
 }
-/** A /particle command run at `tick` from the model root: `particle` is the command's particle argument, pos is relative to the root (~x ~y ~z). */
-export type AnimationParticle = { tick: number; particle: string; pos: [number, number, number]; delta: [number, number, number]; speed: number; count: number };
+/** A /particle command run at `tick` from the model root: `particle` is the command's particle argument, pos is relative to the root (~x ~y ~z),
+ * or with `attach` (a group, object, bone or null id) in that part's frame at the tick it plays. duration: it plays again every game tick for this many clip ticks. */
+export type AnimationParticle = { tick: number; particle: string; pos: [number, number, number]; delta: [number, number, number]; speed: number; count: number; attach?: string; duration?: number };
 /** The categories of /playsound (net.minecraft.sounds.SoundSource). */
 export const soundSources = ['master', 'music', 'record', 'weather', 'block', 'hostile', 'neutral', 'player', 'ambient', 'voice', 'ui'] as const;
 export type SoundSourceName = typeof soundSources[number];
-/** A /playsound key: `sound` is a sound event id, pos is relative to the root (~x ~y ~z); volume, pitch and minVolume are the command's. */
-export type AnimationSound = { tick: number; sound: string; source: SoundSourceName; pos: [number, number, number]; volume: number; pitch: number; minVolume: number };
+/** A /playsound key: `sound` is a sound event id, pos is relative to the root (~x ~y ~z), or to `attach` as on particles; volume, pitch and minVolume are the command's. */
+export type AnimationSound = { tick: number; sound: string; source: SoundSourceName; pos: [number, number, number]; volume: number; pitch: number; minVolume: number; attach?: string };
 export type AnimationClip = { id?: string; name?: string; duration: number; tickRate?: number; tracks: AnimationTrack[]; particles?: AnimationParticle[]; sounds?: AnimationSound[];
     loopMode?: 'once' | 'hold' | 'loop'; loopDelay?: number; endTick?: number; transitionTicks?: number; excludedNodes?: string[];
     layers?: string[]; layerTimings?: AnimationLayerTiming[]; globalInterpolation?: boolean };
@@ -69,7 +70,7 @@ export function animationLayers(data: AnimationData, primary = activeAnimation(d
 }
 export function animationEndTick(clip: AnimationClip): number {
     return clip.endTick ?? clip.tracks.reduce((last, track) => Math.max(last, track.keys[track.keys.length - 1]?.tick ?? 0),
-        Math.max(0, ...(clip.particles ?? []).map(particle => particle.tick), ...(clip.sounds ?? []).map(sound => sound.tick)));
+        Math.max(0, ...(clip.particles ?? []).map(particle => particle.tick + (particle.duration ?? 0)), ...(clip.sounds ?? []).map(sound => sound.tick)));
 }
 export function animationPlayback(clip: AnimationClip, elapsed: number): { tick: number; finished: boolean } {
     const end = animationEndTick(clip), tick = Math.max(0, elapsed), finished = tick >= end + 1;
@@ -111,10 +112,26 @@ export function animationTimelineEnd(data: AnimationData, primary = activeAnimat
 
 /** The game tick a clip tick plays at, as the bake maps it. */
 export const animationGameTick = (tick: number, rate: number) => Math.round(tick * ticksPerSecond / rate);
+/** [game tick, clip tick] of each time a particle key plays: every game tick from its tick through its duration. */
+export function animationParticleTicks(particle: AnimationParticle, rate: number): [number, number][] {
+    const end = particle.tick + (particle.duration ?? 0), ticks: [number, number][] = [];
+    for (let tick = animationGameTick(particle.tick, rate); tick <= animationGameTick(end, rate); tick++) {
+        ticks.push([tick, Math.min(end, Math.max(particle.tick, Math.round(tick * rate / ticksPerSecond)))]);
+    }
+    return ticks;
+}
 /** A loop restarts every period game ticks, as the data pack's clip counter does after its last tick and loop delay. */
 export function animationLoopPeriod(data: AnimationData, clip: AnimationClip): number | undefined {
     const rate = clip.tickRate ?? ticksPerSecond;
     return clip.loopMode === 'loop' ? animationGameTick(animationTimelineEnd(data, clip), rate) + animationGameTick(clip.loopDelay ?? 0, rate) + 1 : undefined;
+}
+/**
+ * The clip ticks after which `clip` plays its keys again while `primary` plays, as the preview repeats it (and the bake samples it);
+ * undefined unless it loops by itself. A layer placed on the timeline restarts at its starts instead.
+ */
+export function clipLoopTicks(data: AnimationData, clip: AnimationClip, primary = clip): number | undefined {
+    if (clip.loopMode !== 'loop' || clip !== primary && primary.layerTimings?.some(timing => timing.id === (clip.id ?? 'default'))) return undefined;
+    return (clip === primary ? animationTimelineEnd(data, clip) : animationEndTick(clip)) + 1 + (clip.loopDelay ?? 0);
 }
 
 const expressionCache = new Map<string, NonNullable<ReturnType<typeof compileMathExpression>>>();
@@ -308,8 +325,9 @@ export function keyChannelValues(key: AnimationKey, channel: AnimationChannel, t
     });
 }
 
+/** `period`: a looping clip's clipLoopTicks, so the auto handles of its first and last keys lean on the keys across the loop. */
 export function sampleChannelValues(keys: AnimationKey[], channel: AnimationChannel, tick: number, rate = ticksPerSecond,
-    base: AnimationTransform = keys[0]?.transform): number[] {
+    base: AnimationTransform = keys[0]?.transform, period?: number): number[] {
     const segment = channelSegment(keys, channel, tick);
     if (!segment) return [0, 1, 2].map(axis => base ? channelValue(base, channel, axis) : channel === 'scale' ? 1 : 0);
     const { previous, target, amount } = segment;
@@ -320,12 +338,12 @@ export function sampleChannelValues(keys: AnimationKey[], channel: AnimationChan
     const to = keyChannelValues(target, channel, tick, rate, phase, true);
     if (keyCurve(target, channel) === 'bezier') {
         // Auto handles need a neighbor on each side; every value is read at this tick like the linear segment's.
-        const entries = channelKeys(keys, channel), index = entries.indexOf(target), start = Math.max(0, index - 2), at = index - start;
-        const points = entries.slice(start, index + 2).map(key => keyHandlePoints(key, channel, tick, rate, phase));
+        const entries = channelKeys(keys, channel), index = entries.indexOf(target);
+        const points = [index - 2, index - 1, index, index + 1].map(at => handlePoints(entries, at, channel, rate, period, tick, phase));
         return [0, 1, 2].map(axis => {
-            const line = points.map(point => point[axis]);
-            return bezierSegmentValue(line[at - 1], axisHandles(line, at - 1, previous.handles?.[channel], axis).right,
-                axisHandles(line, at, target.handles?.[channel], axis).left, line[at], tick);
+            const line = points.map(point => point?.[axis]);
+            return bezierSegmentValue(line[1]!, axisHandles(line, 1, previous.handles?.[channel], axis).right,
+                axisHandles(line, 2, target.handles?.[channel], axis).left, line[2]!, tick);
         });
     }
     if (channel === 'rotation' && !previous.values?.rotation && !target.values?.rotation && !target.pre?.rotation) {
@@ -337,24 +355,43 @@ export function sampleChannelValues(keys: AnimationKey[], channel: AnimationChan
     return from.map((value, axis) => value + (to[axis] - value) * amount);
 }
 
-function keyHandlePoints(key: AnimationKey, channel: AnimationChannel, tick: number, rate: number, t: number): HandlePoint[] {
+function keyHandlePoints(key: AnimationKey, channel: AnimationChannel, tick: number, rate: number, t: number, shift = 0): HandlePoint[] {
     const out = keyChannelValues(key, channel, tick, rate, t), into = keyChannelValues(key, channel, tick, rate, t, true);
-    return [0, 1, 2].map(axis => ({ tick: key.tick, in: into[axis], out: out[axis] }));
+    return [0, 1, 2].map(axis => ({ tick: key.tick + shift, in: into[axis], out: out[axis] }));
 }
 
-/** Every key's absolute [tick, value] handles on `channel` per axis, at the keys' own values. */
-export function channelHandles(keys: AnimationKey[], channel: AnimationChannel, rate = ticksPerSecond): { left: [number, number][]; right: [number, number][] }[] {
-    const entries = channelKeys(keys, channel), points = entries.map(key => keyHandlePoints(key, channel, key.tick, rate, 0));
+/**
+ * The points of entries[index]; past either end, the key a looping clip plays there: before the first key the last one before
+ * it comes round again (period ticks earlier), after the last key the first one after it went (period ticks later).
+ * Values are read at `tick`, else at each key's own tick.
+ */
+function handlePoints(entries: AnimationKey[], index: number, channel: AnimationChannel, rate: number, period?: number, tick?: number, t = 0): HandlePoint[] | undefined {
+    let key: AnimationKey | undefined = entries[index], shift = 0;
+    if (!key && period && entries.length > 1 && (index === -1 || index === entries.length)) {
+        const first = entries[0], last = entries[entries.length - 1];
+        if (index < 0) for (const entry of entries) { if (entry.tick < first.tick + period) key = entry; }
+        else key = entries.find(entry => entry.tick > last.tick - period);
+        shift = index < 0 ? -period : period;
+        // A period holding just the one key has nothing across the loop to lean on.
+        if (key === (index < 0 ? first : last)) key = undefined;
+    }
+    return key && keyHandlePoints(key, channel, tick ?? key.tick, rate, t, shift);
+}
+
+/** Every key's absolute [tick, value] handles on `channel` per axis, at the keys' own values; `period` as in sampleChannelValues. */
+export function channelHandles(keys: AnimationKey[], channel: AnimationChannel, rate = ticksPerSecond, period?: number): { left: [number, number][]; right: [number, number][] }[] {
+    const entries = channelKeys(keys, channel);
+    const points = Array.from({ length: entries.length + 2 }, (_, at) => handlePoints(entries, at - 1, channel, rate, period));
     return entries.map((key, index) => {
-        const sides = [0, 1, 2].map(axis => axisHandles(points.map(point => point[axis]), index, key.handles?.[channel], axis));
+        const sides = [0, 1, 2].map(axis => axisHandles(points.map(point => point?.[axis]), index + 1, key.handles?.[channel], axis));
         return { left: sides.map(side => side.left), right: sides.map(side => side.right) };
     });
 }
 
 /** Sets `key`'s handle type on `channel`; aligned and free keep the handles shown now, aligned turned onto one slope. */
-export function setKeyHandleType(keys: AnimationKey[], key: AnimationKey, channel: AnimationChannel, type: HandleType, rate = ticksPerSecond): void {
+export function setKeyHandleType(keys: AnimationKey[], key: AnimationKey, channel: AnimationChannel, type: HandleType, rate = ticksPerSecond, period?: number): void {
     if (type === 'aligned' || type === 'free') {
-        const index = channelKeys(keys, channel).indexOf(key), shown = channelHandles(keys, channel, rate)[index];
+        const index = channelKeys(keys, channel).indexOf(key), shown = channelHandles(keys, channel, rate, period)[index];
         const point = keyHandlePoints(key, channel, key.tick, rate, 0);
         const left = shown.left.map(([tick, value], axis): [number, number] => [tick - key.tick, value - point[axis].in]);
         const right = shown.right.map(([tick, value], axis): [number, number] => [tick - key.tick, value - point[axis].out]);
@@ -370,11 +407,11 @@ export function setKeyHandleType(keys: AnimationKey[], key: AnimationKey, channe
     }
 }
 
-/** Moves one handle of one axis to [tick, value]; an auto handle becomes aligned and a vector one free, as dragging does in Blender. */
+/** Moves one handle of one axis to [tick, value]; an auto (or Catmull-Rom) handle becomes aligned and a vector one free, as dragging does in Blender. */
 export function moveKeyHandle(keys: AnimationKey[], key: AnimationKey, channel: AnimationChannel, axis: number, side: 'left' | 'right',
-    [tick, value]: [number, number], rate = ticksPerSecond): void {
+    [tick, value]: [number, number], rate = ticksPerSecond, period?: number): void {
     const type = key.handles?.[channel]?.type ?? 'auto-clamped';
-    if (type !== 'aligned' && type !== 'free') setKeyHandleType(keys, key, channel, type === 'vector' ? 'free' : 'aligned', rate);
+    if (type !== 'aligned' && type !== 'free') setKeyHandleType(keys, key, channel, type === 'vector' ? 'free' : 'aligned', rate, period);
     const handles = key.handles![channel]!, point = keyHandlePoints(key, channel, key.tick, rate, 0)[axis];
     const moved: [number, number] = side === 'left' ? [Math.min(0, tick - key.tick), value - point.in] : [Math.max(0, tick - key.tick), value - point.out];
     handles[side]![axis] = moved;
@@ -411,7 +448,7 @@ export function interpolationTick(keys: AnimationKey[], tick: number, ticks?: nu
     return tick <= start ? previous : previous + (tick - start) / (target - start) * (target - previous);
 }
 
-export function sampleTrack(keys: AnimationKey[], tick: number, rate = ticksPerSecond, base?: AnimationTransform, pivot?: number[] | null): Matrix4 {
+export function sampleTrack(keys: AnimationKey[], tick: number, rate = ticksPerSecond, base?: AnimationTransform, pivot?: number[] | null, period?: number): Matrix4 {
     const keyedPivot = samplePivot(keys, tick);
     if (keyedPivot !== undefined) pivot = keyedPivot;
     if (keys.some(keyUsesChannels)) {
@@ -422,7 +459,7 @@ export function sampleTrack(keys: AnimationKey[], tick: number, rate = ticksPerS
         if (anchor && (!anchor.channels || anchor.channels.length === animationChannels.length) && !anchor.values && !anchor.pre) {
             return transformMatrix(anchor.transform);
         }
-        const rotation = sampleChannelValues(keys, 'rotation', tick, rate, base);
+        const rotation = sampleChannelValues(keys, 'rotation', tick, rate, base, period);
         const segment = channelSegment(keys, 'rotation', tick);
         const left = new Quaternion().setFromEuler(new Euler(...rotation.map(value => value * Math.PI / 180) as [number, number, number]));
         const right = new Quaternion().fromArray(minecraftTransformParts(base ?? keys[0].transform).right_rotation);
@@ -430,14 +467,14 @@ export function sampleTrack(keys: AnimationKey[], tick: number, rate = ticksPerS
             right.fromArray(minecraftTransformParts(segment.previous.transform).right_rotation);
             if (segment.previous !== segment.target && keyCurve(segment.target, 'rotation') !== 'step' && !isDisplayReplacement(keys, keys.indexOf(segment.target))) {
                 const to = new Quaternion().fromArray(minecraftTransformParts(segment.target.transform).right_rotation);
-                const scaleAt = (key: AnimationKey) => sampleChannelValues(keys, 'scale', key.tick, rate, base);
+                const scaleAt = (key: AnimationKey) => sampleChannelValues(keys, 'scale', key.tick, rate, base, period);
                 const steady = steadyRights(right, scaleAt(segment.previous), to, scaleAt(segment.target));
                 right.slerp(to, segment.amount);
                 if (steady) steadySplit(left, right, steady, segment.amount);
             }
         }
-        const value = transformMatrix({ translation: sampleChannelValues(keys, 'translation', tick, rate, base),
-            scale: sampleChannelValues(keys, 'scale', tick, rate, base), left_rotation: left.toArray(), right_rotation: right.toArray() });
+        const value = transformMatrix({ translation: sampleChannelValues(keys, 'translation', tick, rate, base, period),
+            scale: sampleChannelValues(keys, 'scale', tick, rate, base, period), left_rotation: left.toArray(), right_rotation: right.toArray() });
         if (!pivot) return value;
         const translation = channelSegment(keys, 'translation', tick);
         const from = translation?.previous.transform ?? base ?? keys[0].transform;
@@ -622,6 +659,7 @@ export function checkAnimationSound(sound: AnimationSound): void {
     if (!Number.isSafeInteger(sound.tick) || sound.tick < 0) throw new Error('사운드 틱은 0 이상의 정수여야 합니다.');
     if (!soundSources.includes(sound.source)) throw new Error('알 수 없는 사운드 카테고리입니다.');
     if (!vector(sound.pos)) throw new Error('사운드 위치는 유한한 숫자여야 합니다.');
+    if (sound.attach !== undefined && (typeof sound.attach !== 'string' || !sound.attach || sound.attach.length > 256)) throw new Error('사운드를 붙일 파츠가 잘못되었습니다.');
     if (!float(sound.volume, 0, 3.4e38)) throw new Error('사운드 볼륨은 0 이상이어야 합니다.');
     if (!float(sound.pitch, 0, 2)) throw new Error('사운드 피치는 0 ~ 2 사이여야 합니다.');
     if (!float(sound.minVolume, 0, 1)) throw new Error('최소 볼륨은 0 ~ 1 사이여야 합니다.');
@@ -633,8 +671,19 @@ export function checkAnimationParticle(particle: AnimationParticle): void {
     if (!particle || typeof particle.particle !== 'string' || /[\r\n]/.test(particle.particle)) throw new Error('파티클은 한 줄로 입력해 주세요.');
     if (!Number.isSafeInteger(particle.tick) || particle.tick < 0) throw new Error('파티클 틱은 0 이상의 정수여야 합니다.');
     if (!vector(particle.pos) || !vector(particle.delta)) throw new Error('파티클 위치와 범위는 유한한 숫자여야 합니다.');
+    if (particle.attach !== undefined && (typeof particle.attach !== 'string' || !particle.attach || particle.attach.length > 256)) throw new Error('파티클을 붙일 파츠가 잘못되었습니다.');
+    if (particle.duration !== undefined && (!Number.isSafeInteger(particle.duration) || particle.duration < 0 || particle.duration > 100_000)) throw new Error('파티클 지속 시간은 0 ~ 100,000틱 사이의 정수여야 합니다.');
     if (typeof particle.speed !== 'number' || !Number.isFinite(particle.speed) || particle.speed < 0) throw new Error('파티클 속도는 0 이상이어야 합니다.');
     if (!Number.isSafeInteger(particle.count) || particle.count < 0 || particle.count > 2147483647) throw new Error('파티클 개수는 0 이상의 정수여야 합니다.');
+}
+
+/** Where a particle or sound key plays from the root: pos turned and moved with its attached part's pose (its scale left out), or pos itself when the part is not in `pose`. */
+export function animationEventPosition(event: AnimationParticle | AnimationSound, pose?: ReadonlyMap<string, { matrix: number[] }>): [number, number, number] {
+    const node = event.attach ? pose?.get(event.attach) : undefined;
+    if (!node) return event.pos;
+    const position = new Vector3(), rotation = new Quaternion();
+    new Matrix4().fromArray(node.matrix).decompose(position, rotation, new Vector3());
+    return new Vector3(...event.pos).applyQuaternion(rotation).add(position).toArray();
 }
 
 function validateAnimationClip(value: any, objects: Set<string>, groups: Set<string>, rig: Set<string>): void {

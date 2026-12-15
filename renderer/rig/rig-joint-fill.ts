@@ -102,10 +102,10 @@ export function fitJointLayer(section: Box3, first: number, last: number, crossS
     const measures = [normal, faces[0].n, faces[1].n].map(axis => travels.map(travel => travel.dot(axis)));
     measures.push(travels.map((travel, i) => Math.min(...faces.map((face, end) =>
         Math.max((end ? -1 : 1) * (i & 1 ? 1 : -1) * travel.dot(face.u), (end ? -1 : 1) * (i & 2 ? 1 : -1) * travel.dot(face.v)))) - margin));
-    // Where nothing opens (the arms overlap all round) the layer keeps the fit it had as it closed: measured from the corner nearest to
-    // opening, it lies flat there, hidden, rather than switching to another fill (that switch jumped by a fifth of the arm).
-    const nearest = Math.max(...measures.flat());
-    if (nearest <= 0) for (const gaps of measures) gaps.forEach((gap, i) => gaps[i] = gap - nearest);
+    // Where nothing opens (the arms overlap all round) the layer lies flat over the whole section, hidden between the arms' faces, rather
+    // than switching to another fill (that switch jumped by a fifth of the arm) or shrinking to a corner: the game interpolates scale
+    // between ticks, so a piece closing to a corner left the joint open for the tick before.
+    const closed = Math.max(...measures.flat()) <= 0;
     // Along a pair of edges (from corner i to j) each measure is open from an end it opens at to where it closes. The kept range runs
     // over all of them; an end that barely opens (by less than the margin) is let go gradually, so the range moves smoothly with the bend.
     const ease = (gap: number) => Math.min(1, Math.max(0, gap / margin));
@@ -122,7 +122,7 @@ export function fitJointLayer(section: Box3, first: number, last: number, crossS
     };
     const range = (values: number[]) => [Math.min(...values), Math.max(...values)];
     // A tile keeps to its own part of the kept range.
-    const keptA = kept([[0, 1], [2, 3]]), keptC = kept([[0, 2], [1, 3]]);
+    const keptA = closed ? [0, 1] : kept([[0, 1], [2, 3]]), keptC = closed ? [0, 1] : kept([[0, 2], [1, 3]]);
     const size = section.getSize(new Vector3()), [a0, a1] = clip(keptA, tile.min.x, tile.max.x, section.min.x, size.x);
     const [c0, c1] = clip(keptC, tile.min.z, tile.max.z, section.min.z, size.z);
     const point = (quad: Vector3[], a: number, c: number) => quad[0].clone().lerp(quad[1], a).lerp(quad[2].clone().lerp(quad[3], a), c);

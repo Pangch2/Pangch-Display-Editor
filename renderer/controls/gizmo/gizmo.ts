@@ -1378,9 +1378,11 @@ async function flipSelected(axis: FlipAxis): Promise<void> {
     const isMulti = _isMultiSelection();
     const activePivotMode = pivotMode;
     const selectedGroupIds = new Set(currentSelection.groups);
-    const preserveGroupBounds = selectedGroupIds.size > 0;
+    // Groups and center-anchored selections (select all, marquee) pivot on the bounds center, so they flip in place.
+    const preserveBounds = selectedGroupIds.size > 0
+        || isMulti && _selectionAnchorMode === 'center' && !_multiSelectionExplicitPivot && !isCustomPivot;
     updateHelperPosition();
-    const pivotWorld = activePivotMode === 'center' || preserveGroupBounds
+    const pivotWorld = activePivotMode === 'center' || preserveBounds
         ? _getSelectionCenterWorld()
         : selectionHelper.position.clone();
     const multiPivotState = isMulti ? {
@@ -1413,7 +1415,7 @@ async function flipSelected(axis: FlipAxis): Promise<void> {
     reflectGroups(loadedObjectGroup, selectedGroupIds, axis, pivotWorld);
     const sourceResult = await flipObjectUuids(
         loadedObjectGroup, selectedUuids, axis, pivotWorld,
-        preserveGroupBounds ? 'center' : activePivotMode,
+        preserveBounds ? 'center' : activePivotMode,
         updateSelectionOverlay, undefined, false, resolvedNextNames.slice(0, selectedUuids.length)
     );
     const linkedResult = await flipObjectUuids(

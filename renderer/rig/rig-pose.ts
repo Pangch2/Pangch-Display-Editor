@@ -112,6 +112,7 @@ export function rigIkSyncPositions(pose: AnimationPose, point: RigNull): Map<str
 function solveNullIk(pose: AnimationPose, children: Map<string, string[]>, point: RigNull): void {
     const chain = nullIkChain(pose, point), goal = position(pose, point.id);
     if (!chain || !goal) return;
+    const weight = pose.get(point.id)?.ikWeight ?? 1, still = new Quaternion();
     const before = chain.map(id => position(pose, id)!), solved = before.map(entry => entry.clone());
     fabrik(solved, goal, position(pose, point.ikPole));
     // turns[i]: the world turn applied to chain[i] and everything under it.
@@ -122,6 +123,7 @@ function solveNullIk(pose: AnimationPose, children: Map<string, string[]>, point
         if (index === chain.length - 1) { turns.push(above); break; }
         const joint = before[index].clone().applyMatrix4(above), next = before[index + 1].clone().applyMatrix4(above);
         turn.setFromUnitVectors(next.sub(joint).normalize(), solved[index + 1].clone().sub(solved[index]).normalize());
+        if (weight < 1) turn.slerp(still, 1 - weight);
         step.makeTranslation(joint.x, joint.y, joint.z).multiply(rotation.makeRotationFromQuaternion(turn)).multiply(back.makeTranslation(-joint.x, -joint.y, -joint.z));
         turns.push(step.clone().multiply(above));
     }

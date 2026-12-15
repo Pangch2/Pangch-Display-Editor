@@ -143,10 +143,12 @@ body.animation-active #main-content { bottom: var(--animation-panel-height, 360p
 .animation-key.disconnected { border-style: dashed; background: #252528; }
 .animation-key.disconnected.selected { background: #70c7ff; }
 .animation-key.curved { border-radius: 50%; }
-.animation-event-name { position: absolute; top: 5px; overflow: hidden; color: #b9c9d4; font-size: 11px; line-height: 18px; white-space: nowrap; text-overflow: ellipsis; pointer-events: none; }
-.animation-event-name.selected { color: #70c7ff; }
+.animation-event-bar { position: absolute; top: 5px; height: 18px; min-width: 6px; box-sizing: border-box; padding: 0; border: 1px solid #82a1b5; border-radius: 3px; background: #4d6b7e; cursor: grab; touch-action: none; }
+.animation-event-bar.selected { border-color: #b8e4ff; background: #70c7ff; }
+.animation-event-bar-end { position: absolute; top: 0; right: 0; width: 6px; height: 100%; cursor: ew-resize; }
+.animation-tabs { display: flex; gap: 2px; }
 #animation-panel [hidden] { display: none; }
-:is(.animation-controls, .animation-tools) button[aria-pressed="true"] { border-color: var(--ui-accent); background: var(--ui-selected-bg); color: var(--ui-accent); }
+:is(.animation-controls, .animation-tools) button:is([aria-pressed="true"], [aria-selected="true"]) { border-color: var(--ui-accent); background: var(--ui-selected-bg); color: var(--ui-accent); }
 .animation-tools select { color-scheme: dark; max-width: 130px; font-size: 11px; }
 .animation-graph-row { height: 100px; }
 .animation-graph-row .animation-key { transform: translate(-50%, -50%) rotate(45deg); cursor: move; }
@@ -196,6 +198,10 @@ body.animation-active #main-content { bottom: var(--animation-panel-height, 360p
   .animation-inspector-section + .animation-inspector-section { border-top: 0; border-left: 1px solid #414149; }
   .animation-inspector select { flex: 1; width: 0; }
   .animation-key-values label input:not([type=checkbox]) { width: 120px; max-width: 70%; }
+}
+/* The sound category select needs 243px without a horizontal scrollbar; particle fields fit too. */
+@container (width > 720px) {
+  #animation-panel:is([data-timeline-tab="particles"], [data-timeline-tab="sounds"]) .animation-inspector { width: 248px; }
 }
 
 .menu-bar-logo {

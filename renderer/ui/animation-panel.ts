@@ -4,10 +4,10 @@ import { animationCameraItem } from '../animation/animation-data';
 import { animationCameraObject, animationViewMatrix, isAnimationCameraPreview, setAnimationCameraPreview } from '../animation/animation-camera';
 import { addDisplayObject, replaceDisplayObjects } from '../load-project/display/mesh-builder';
 import { objectRef } from '../scene-store/object-access';
-import { animationData, animationSession, captureAnimationSnapshot, previewAnimation, restoreAnimationSnapshot, placeAnimationCamera,
+import { animationData, animationEventPositionAt, animationProjectData, animationSession, captureAnimationSnapshot, previewAnimation, restoreAnimationSnapshot, placeAnimationCamera,
     recordAnimationTransform, setAnimationEnabled, syncAnimationTargets, selectAnimationClip, previewAnimationPlayback, previewCamera, captureAnimationPose } from '../animation/animation-state';
 import { animationEasings, animationChannels, animationEndTick, animationLayers, animationPlayback, channelKeys, keyHasChannel, keyCurve, setKeyCurve, keyChannelValues, animationExpression,
-    copyKeyChannels, removeKeyChannels, mergeAnimationKey, offsetAnimationChannel, keyTransform, animationTimelineEnd, ticksPerSecond, channelHandles, setKeyHandleType, moveKeyHandle,
+    copyKeyChannels, removeKeyChannels, mergeAnimationKey, offsetAnimationChannel, keyTransform, animationTimelineEnd, ticksPerSecond, channelHandles, setKeyHandleType, moveKeyHandle, clipLoopTicks,
     type AnimationChannel, type AnimationClip, type AnimationCurve, type AnimationKey, type AnimationTrack, type AnimationVector } from '../animation/animation-data';
 import { animationGraphLayout, graphHeight, renderAnimationGraph, type GraphChannel, type GraphLayout, type HandleSide } from './animation-graph';
 import { handleTypes, type HandleType } from '../animation/animation-handles';
@@ -57,14 +57,19 @@ panel.innerHTML = `<div class="details-resizer animation-resizer" role="separato
     </div>
     </div>
     <div class="animation-tools animation-toolbar" role="toolbar" aria-label="타임라인 편집">
-        <div class="animation-view-tools" role="group" aria-label="타임라인 보기">
+        <div class="animation-tabs" role="tablist" aria-label="타임라인 종류">
+            <button type="button" role="tab" data-timeline-tab="keys" aria-selected="true">키프레임</button>
+            <button type="button" role="tab" data-timeline-tab="particles" aria-selected="false" title="파티클 키를 한 줄씩 막대로 보여 줍니다.">파티클</button>
+            <button type="button" role="tab" data-timeline-tab="sounds" aria-selected="false" title="사운드 키를 한 줄씩 보여 줍니다.">사운드</button>
+        </div>
+        <div class="animation-view-tools" role="group" aria-label="타임라인 보기" data-tab="keys">
             <button id="animation-graph-toggle" type="button" data-icon="&#xE60D;" aria-pressed="false" title="키프레임 / 그래프 보기 전환">그래프</button>
             <button id="animation-graph-overlay" type="button" aria-pressed="false" title="선택한 채널의 X·Y·Z 곡선을 함께 표시 (빨강·초록·파랑)" hidden>XYZ</button>
             <button id="animation-graph-normalize" type="button" aria-pressed="false" title="곡선마다 자기 값 범위를 행 높이에 맞춰 표시" hidden>정규화</button>
             <button id="animation-global-interpolation" type="button" aria-pressed="false" title="켜면 멈춰 있던 파츠가 이전 키 자세를 유지하다가, 클립 전체에서 다음 키 직전의 마지막 키프레임부터 다음 키까지 보간합니다. 움직이며 도착한 키에서는 멈추지 않고 이어집니다. 끄면 파츠별 이전 키부터 보간합니다.">전체 보간</button>
             <button id="animation-ghost" type="button" aria-pressed="false" title="1틱 전 자세를 하늘색 외곽선으로 표시합니다. 그 뒤로 움직인 파츠만 보이며 재생 중에는 숨깁니다.">이전 동작</button>
         </div>
-        <div class="animation-actions" role="group" aria-label="키프레임 편집">
+        <div class="animation-actions" role="group" aria-label="키프레임 편집" data-tab="keys">
         <button id="animation-add" type="button" data-icon="&#xE5E2;" title="선택한 파츠의 현재 포즈를 키프레임으로 추가" disabled>키 추가</button>
         <button id="animation-duplicate" type="button" data-icon="&#xE3FD;" disabled>키 복제</button>
         <button id="animation-delete" type="button" data-icon="&#xE18E;" disabled>키 삭제</button>
@@ -79,7 +84,7 @@ panel.innerHTML = `<div class="details-resizer animation-resizer" role="separato
     </div></div>
     <div class="animation-workspace">
     <aside class="animation-inspector animation-tools" aria-label="키프레임 속성">
-        <div class="animation-inspector-section">
+        <div class="animation-inspector-section" data-tab="keys">
         <strong>키프레임 속성</strong>
         <p class="animation-inspector-hint">타임라인에서 키를 선택해 편집하세요.</p>
         <label id="animation-channel-label">채널 <select id="animation-channel" class="pde-input" aria-label="편집할 변형 채널과 축">
@@ -96,6 +101,7 @@ panel.innerHTML = `<div class="details-resizer animation-resizer" role="separato
         </select></label>
         <label id="animation-handle-label" hidden>핸들 <select id="animation-handle-type" class="pde-input" aria-label="선택한 키프레임의 베지어 핸들 종류" title="베지어 구간에 닿은 키의 값 핸들">
             <option value="" disabled>선택 없음</option><option value="auto-clamped">자동 (넘침 방지)</option><option value="auto">자동</option>
+            <option value="catmull-rom" title="Blockbench의 Catmull-Rom 보간처럼 이웃 키를 지나며 이어집니다. 키 간격과 상관없이 구간마다 같은 비율로 휩니다.">Catmull-Rom</option>
             <option value="vector">벡터</option><option value="aligned">정렬</option><option value="free">자유</option><option value="mixed" disabled>혼합</option>
         </select></label>
         <button id="animation-curve-add" type="button" title="선택한 구간 곡선의 가장 넓은 간격에 점을 추가합니다. 그래프 선을 더블클릭해도 추가됩니다." hidden disabled>곡선 점 추가</button>
@@ -105,7 +111,7 @@ panel.innerHTML = `<div class="details-resizer animation-resizer" role="separato
         <span class="animation-pre-values" hidden>${['X', 'Y', 'Z'].map((axis, index) => `<label>${axis} 진입 <input class="pde-input" data-animation-pre="${index}" aria-label="키프레임 ${axis} 진입 값 또는 수식" maxlength="1024"></label>`).join('')}</span>
         <small>time: 초 · tick: 틱 · t: 구간 진행률 · value: 기본 값 · sin(2*pi*time)</small>
     </div></div>
-        <div class="animation-inspector-section animation-camera-tools" role="group" aria-label="카메라 애니메이션">
+        <div class="animation-inspector-section animation-camera-tools" role="group" aria-label="카메라 애니메이션" data-tab="keys">
             <strong>카메라</strong>
             <label title="카메라 오브젝트를 따라 시점을 이동합니다. 끄면 편집 시점으로 돌아갑니다."><input id="animation-camera-preview" type="checkbox">카메라 미리보기</label>
             <button id="animation-camera-add" type="button">카메라 키 추가</button>
@@ -199,6 +205,9 @@ const channelSelect = panel.querySelector<HTMLSelectElement>('#animation-channel
 channelSelect.value = 'all:0';
 const channelLabel = panel.querySelector<HTMLElement>('#animation-channel-label')!;
 let graphMode = false, graphOverlay = false, graphNormalize = false;
+// Keyframe tracks, or one row per particle or sound key.
+let timelineTab: 'keys' | 'particles' | 'sounds' = 'keys';
+const tabButtons = [...panel.querySelectorAll<HTMLButtonElement>('[data-timeline-tab]')];
 let selectedKeys = new Map<string, Set<number>>();
 let copiedKeys: Array<{ id: string; key: AnimationKey }> = [];
 let selectionIds = new Set<string>();
@@ -302,8 +311,17 @@ function syncTargetFilter(): void {
     }
 }
 const keyValues = panel.querySelector<HTMLElement>('.animation-key-values')!;
-const particleEditor = initAnimationParticleEditor(panel.querySelector<HTMLElement>('.animation-inspector')!, action => editAnimation(action), seekTick);
-const soundEditor = initAnimationSoundEditor(panel.querySelector<HTMLElement>('.animation-inspector')!, action => editAnimation(action), seekTick);
+// Parts a particle or sound key can follow, armature bones first.
+const partOrder = ['bone', 'null', 'group', 'object'];
+const eventParts = (): [string, string][] => [...animationSession(root).local].sort(([, a], [, b]) => partOrder.indexOf(a.type) - partOrder.indexOf(b.type)).map(([id]) => [id, partName(id)]);
+// The part a new particle or sound key goes on: the primary selection, else any selected part.
+const selectedEventPart = (): [string, string] | undefined => {
+    const primary = selectionPrimary && (selectionPrimary.type === 'group' ? selectionPrimary.id : selectionPrimary.uuid);
+    const id = [primary, ...selectionIds].find(id => id && animationSession(root).local.has(id));
+    return id ? [id, partName(id)] : undefined;
+};
+const particleEditor = initAnimationParticleEditor(panel.querySelector<HTMLElement>('.animation-inspector')!, action => editAnimation(action), seekTick, eventParts, selectedEventPart);
+const soundEditor = initAnimationSoundEditor(panel.querySelector<HTMLElement>('.animation-inspector')!, action => editAnimation(action), seekTick, eventParts, selectedEventPart);
 const clipControls = initAnimationClipControls(() => selectionIds, action => editAnimation(action), id => {
     const wasPlaying = playing;
     void enqueue(async () => {
@@ -329,11 +347,16 @@ sharedTickInput.onchange = () => {
 };
 
 function editChannel(): GraphChannel { return channelSelect.value.split(':')[0] as GraphChannel; }
+// The active clip's loop, so handles across it are shown and edited as playback uses them.
+function loopTicks(): number | undefined {
+    const project = animationProjectData(root), clip = animationData(root);
+    return project && clip ? clipLoopTicks(project, clip) : undefined;
+}
 function visibleKeys(track: AnimationTrack): AnimationKey[] { return channelKeys(track.keys, editChannel()); }
 function graphLayout(track: AnimationTrack | undefined): GraphLayout | undefined {
     if (!graphMode) return undefined;
     const [channel, axis] = channelSelect.value.split(':');
-    return animationGraphLayout(track, channel as GraphChannel, Number(axis), animationData(root)?.tickRate, graphOverlay, graphNormalize);
+    return animationGraphLayout(track, channel as GraphChannel, Number(axis), animationData(root)?.tickRate, graphOverlay, graphNormalize, loopTicks());
 }
 // Selected keys whose own or next segment runs on value handles, with the channels their handle type applies to.
 function bezierKeyEntries() {
@@ -416,7 +439,7 @@ function advancePlayback(now: number): void {
     try {
         const previousTick = session.tick, seconds = playbackStartSeconds + (now - playbackStartedAt) / 1000;
         const finished = previewAnimationPlayback(root, tick, seconds);
-        playAnimationSounds(root.userData.animation, animationData(root), soundSeconds, seconds);
+        playAnimationSounds(root.userData.animation, animationData(root), soundSeconds, seconds, sound => animationEventPositionAt(root, sound));
         soundSeconds = seconds;
         if (session.tick !== previousTick) animationTimeChanged();
         else notifyAnimationPreview(false);
@@ -862,7 +885,7 @@ function nudgeKeyValue(id: string, tick: number, axis: number, delta: number, un
 function setValueHandle(id: string, tick: number, axis: number, side: HandleSide, position: [number, number]): void {
     editAnimation(() => {
         const track = animationData(root)?.tracks.find(entry => entry.id === id), key = track?.keys.find(entry => entry.tick === tick);
-        if (track && key && editChannel() !== 'all') moveKeyHandle(track.keys, key, editChannel() as AnimationChannel, axis, side, position, animationData(root)?.tickRate);
+        if (track && key && editChannel() !== 'all') moveKeyHandle(track.keys, key, editChannel() as AnimationChannel, axis, side, position, animationData(root)?.tickRate, loopTicks());
     }, valueHandleSelector(id, tick, axis, side));
 }
 
@@ -878,7 +901,7 @@ function beginValueHandleDrag(event: PointerEvent, id: string, tick: number, axi
             const key = track?.keys.find(entry => entry.tick === tick);
             if (!track || !key || channel === 'all' || !animationSession(root).enabled) return;
             // The pointer maps through the layout at the start, so the row rescaling around the moving handle does not feed back.
-            const [startTick, startValue] = channelHandles(track.keys, channel, data!.tickRate)[channelKeys(track.keys, channel).indexOf(key)][side][axis];
+            const period = loopTicks(), [startTick, startValue] = channelHandles(track.keys, channel, data!.tickRate, period)[channelKeys(track.keys, channel).indexOf(key)][side][axis];
             const original = JSON.stringify(key.handles), before = captureAnimationSnapshot(root)!;
             drag.rollback = () => { if (animationData(root) === data) { restoreAnimationSnapshot(root, before); previewAnimation(root); changed(false); } };
             let lastX = 0, lastY = 0;
@@ -886,7 +909,7 @@ function beginValueHandleDrag(event: PointerEvent, id: string, tick: number, axi
                 const dx = drag.clientX - startX + timelineScroll.scrollLeft - startScroll, dy = drag.clientY - startY;
                 if (dx !== lastX || dy !== lastY) {
                     lastX = dx; lastY = dy;
-                    moveKeyHandle(track.keys, key, channel, axis, side, [startTick + dx / pixelsPerTick, startValue - dy * layout.unitsPerPixel(axis)], data!.tickRate);
+                    moveKeyHandle(track.keys, key, channel, axis, side, [startTick + dx / pixelsPerTick, startValue - dy * layout.unitsPerPixel(axis)], data!.tickRate, period);
                     previewAnimation(root); changed(false);
                 }
                 if (drag.released) break;
@@ -1001,6 +1024,9 @@ export function syncAnimationPanel(): void {
     graphButton.setAttribute('aria-pressed', String(graphMode));
     globalInterpolationButton.setAttribute('aria-pressed', String(!!data!.globalInterpolation));
     panel.classList.toggle('animation-graph-active', graphMode);
+    for (const tab of tabButtons) tab.setAttribute('aria-selected', String(tab.dataset.timelineTab === timelineTab));
+    panel.dataset.timelineTab = timelineTab;
+    for (const element of panel.querySelectorAll<HTMLElement>('[data-tab]')) element.hidden = element.dataset.tab !== timelineTab;
     channelLabel.hidden = false;
     channelLabel.title = `그래프 다이아몬드: 틱·값 이동 · 선·원형 핸들: 중간 변화 조절 · 사각 핸들: 베지어 값 핸들 · ${getShortcuts('ungroup').join(' / ')}: 앞 구간 끊기 · ${getShortcuts('group').join(' / ')}: 앞 구간 연결`;
     graphButton.title = '키프레임 / 그래프 보기 전환';
@@ -1070,9 +1096,7 @@ function renderAnimationRows(tracks: Map<string, AnimationTrack>): void {
     const visited = new Set<string>();
     const matchingRows = new Set<string>();
     timelineRows = [];
-    // Layer, particle and sound rows are not parts, so only part-targeting filters hide them.
-    if (!graphMode && !targetFilter && !nameFilter && particleEditor.hasRow()) timelineRows.push({ type: 'particles', id: 'particles', depth: 0 });
-    if (!graphMode && !targetFilter && !nameFilter && soundEditor.hasRow()) timelineRows.push({ type: 'sounds', id: 'sounds', depth: 0 });
+    // Layer rows are not parts, so only part-targeting filters hide them.
     if (!graphMode && !targetFilter && !nameFilter) for (const clip of animationLayers(root.userData.animation)) {
         timelineRows.push({ type: 'clip', id: `clip:${clip.id ?? 'default'}`, depth: 0, clip });
     }
@@ -1115,7 +1139,10 @@ function renderAnimationRows(tracks: Map<string, AnimationTrack>): void {
         };
         visitRig(null, 0);
     }
-    timelineRows = timelineRows.filter(row => row.type === 'clip' || row.type === 'particles' || row.type === 'sounds' || matchingRows.has(row.id) || !filtering && (row.animated || row.inheritedAnimation));
+    timelineRows = timelineRows.filter(row => row.type === 'clip' || matchingRows.has(row.id) || !filtering && (row.animated || row.inheritedAnimation));
+    // The particle and sound tabs list one row per key instead, in tick order.
+    if (timelineTab !== 'keys') timelineRows = Array.from({ length: (timelineTab === 'particles' ? particleEditor : soundEditor).count() },
+        (_, index) => ({ type: timelineTab as 'particles' | 'sounds', id: String(index), depth: 0 }));
     timelineTracks = filtering ? new Map([...tracks].filter(([id]) => matchesTargetFilter(id))) : tracks;
     renderedRows.clear(); rows.replaceChildren();
     rows.style.height = `${timelineRows.length * (graphMode ? graphHeight : 28)}px`;
@@ -1145,6 +1172,8 @@ function renderAnimationRows(tracks: Map<string, AnimationTrack>): void {
     graphNormalizeButton.setAttribute('aria-pressed', String(graphNormalize));
     mirroredPasteButton.disabled = !copiedKeys.length;
     emptyMessage.hidden = timelineRows.length > 0;
+    if (timelineTab === 'keys') emptyMessage.innerHTML = '파츠를 선택한 뒤 키 추가로 시작하세요.<br>포즈를 바꾸면 현재 틱에 키가 자동으로 기록됩니다.';
+    else emptyMessage.textContent = `오브젝트를 선택한 뒤 왼쪽의 ${timelineTab === 'particles' ? '파티클' : '사운드'} 키 추가로 시작하세요. 선택한 오브젝트에 붙습니다.`;
 }
 
 function renderVisibleAnimationRows(): void {
@@ -1162,7 +1191,7 @@ function renderVisibleAnimationRows(): void {
         const { type, id, depth, clip, animated } = timelineRows[index];
         if (type === 'clip' || type === 'particles' || type === 'sounds') {
             const row = type === 'clip' ? renderAnimationLayerRow(clip!, pixelsPerTick, editAnimation, seekTick)
-                : type === 'particles' ? particleEditor.renderRow(pixelsPerTick) : soundEditor.renderRow(pixelsPerTick);
+                : (type === 'particles' ? particleEditor : soundEditor).renderRow(Number(id), pixelsPerTick);
             row.dataset.id = id; row.style.top = `${index * height}px`;
             const next = [...renderedRows].filter(([other]) => other > index).sort(([a], [b]) => a - b)[0]?.[1];
             rows.insertBefore(row, next ?? null); renderedRows.set(index, row);
@@ -1338,6 +1367,13 @@ graphButton.onclick = () => {
     cancelScrub?.(); graphMode = !graphMode;
     syncAnimationPanel(); panel.focus();
 };
+for (const tab of tabButtons) tab.onclick = () => {
+    cancelScrub?.();
+    timelineTab = tab.dataset.timelineTab as typeof timelineTab;
+    // Graphs and keyframe selection belong to the keyframe tab.
+    graphMode = false; selectedKeys.clear(); timelineScroll.scrollTop = 0;
+    syncAnimationPanel();
+};
 channelSelect.onchange = () => { cancelScrub?.(); syncAnimationPanel(); };
 window.addEventListener('pde:shortcuts-changed', syncAnimationPanel);
 function seekTick(tick: number): void {
@@ -1402,7 +1438,7 @@ handleSelect.onchange = () => {
     const type = handleSelect.value as HandleType;
     if (!handleTypes.includes(type)) return;
     editAnimation(() => {
-        for (const { track, key, channels } of bezierKeyEntries()) for (const channel of channels) setKeyHandleType(track.keys, key, channel, type, animationData(root)?.tickRate);
+        for (const { track, key, channels } of bezierKeyEntries()) for (const channel of channels) setKeyHandleType(track.keys, key, channel, type, animationData(root)?.tickRate, loopTicks());
     });
 };
 mirroredPasteButton.onclick = () => { cancelScrub?.(); void enqueue(() => pasteKeys(true)); };
@@ -1675,7 +1711,8 @@ panel.addEventListener('keydown', event => {
             syncAnimationPanel(); panel.focus();
         });
     } else if (matchesShortcut(event, 'deleteSelection')) {
-        event.preventDefault(); event.stopPropagation(); deleteButton.click();
+        event.preventDefault(); event.stopPropagation();
+        if (timelineTab === 'keys') deleteButton.click(); else (timelineTab === 'particles' ? particleEditor : soundEditor).remove();
     } else if (matchesShortcut(event, 'duplicate')) {
         event.preventDefault(); event.stopPropagation();
         if (!event.repeat) void enqueue(duplicateKeys);
@@ -1833,7 +1870,7 @@ window.addEventListener('pde:animation-properties-updated', () => {
     if (panel.hidden) return;
     if (nameFilter) { syncAnimationPanel(); return; }
     for (const row of rows.children as HTMLCollectionOf<HTMLElement>) {
-        if (row.dataset.clipId !== undefined || row.dataset.id === 'particles' || row.dataset.id === 'sounds') continue; // clip, particle and sound rows keep their own labels
+        if (row.dataset.clipId !== undefined || row.classList.contains('animation-event-row')) continue; // clip, particle and sound rows keep their own labels
         const id = row.dataset.id!;
         const group = root.userData.groups?.get(id);
         const name = group ? group.name : rigName(id) ?? getObjectLabel(root.userData, id) ?? root.userData.objectNames?.get(id) ?? id;
