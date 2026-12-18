@@ -33,9 +33,11 @@ export function gameViewAngles(quaternion: Quaternion): [number, number] {
 }
 
 /** Turns `quaternion` into the in-game view rotation: Minecraft Camera.setRotation uses YXZ with zero roll (player /tp takes yaw and pitch only). */
-export function gameViewQuaternion(quaternion: Quaternion): Quaternion {
-    const [yaw, pitch] = gameViewAngles(quaternion);
-    return quaternion.setFromEuler(new Euler(-pitch, Math.PI - yaw, 0, 'YXZ'));
+export function gameViewQuaternion(quaternion: Quaternion): Quaternion { return viewQuaternion(gameViewAngles(quaternion), quaternion); }
+
+/** The view rotation (looking along -Z) of Minecraft `yaw` and `pitch` in radians. */
+export function viewQuaternion([yaw, pitch]: [number, number], out = new Quaternion()): Quaternion {
+    return out.setFromEuler(new Euler(-pitch, Math.PI - yaw, 0, 'YXZ'));
 }
 
 /** The editing view's world matrix; a camera key stores it as the camera object's pose. */

@@ -195,7 +195,8 @@
   background: transparent;
 }
 
-.scene-drag-preview-more {
+.scene-drag-preview-more,
+.scene-selected-more {
   padding: 4px 12px;
   font-size: 12px;
   color: #9ea4ad;

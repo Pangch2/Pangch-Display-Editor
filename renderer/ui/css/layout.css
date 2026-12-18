@@ -45,9 +45,11 @@ body.animation-active #main-content { bottom: var(--animation-panel-height, 360p
 .animation-toolbar { justify-content: flex-start; gap: 6px 12px; padding: 5px 10px; }
 .animation-view-tools { display: flex; align-items: center; gap: 6px; padding-right: 12px; border-right: 1px solid #414149; }
 .animation-toolbar > .animation-actions { gap: 4px; flex-wrap: nowrap; }
+/* Secondary key actions and fit are icon-only (titles name them) so the toolbar stays on one row. */
+:is(.animation-toolbar > .animation-actions button[data-icon]:not(#animation-add), #animation-fit) { font-size: 0; padding-inline: 6px; }
+:is(.animation-toolbar > .animation-actions button[data-icon]:not(#animation-add), #animation-fit)::before { margin-right: 0; }
 .animation-clip-controls { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 460px; }
 .animation-clip-controls > label { flex: 1; min-width: 0; }
-.animation-clip-controls > .animation-shared-tick { flex: none; }
 .animation-clip-controls > label select { flex: 1; width: 160px; min-width: 0; color-scheme: dark; }
 .animation-settings { position: relative; flex: none; }
 .animation-settings summary { position: relative; list-style: none; cursor: pointer; padding: 4px 24px 4px 8px; line-height: 16px; border: 1px solid var(--ui-control-border); border-radius: var(--ui-control-radius); background: var(--ui-control-bg); white-space: nowrap; }
@@ -102,9 +104,10 @@ body.animation-active #main-content { bottom: var(--animation-panel-height, 360p
 .animation-zoom button { white-space: nowrap; }
 #animation-add { color: #9fd5f7; border-color: #4c6577; }
 .animation-camera-tools label { justify-content: flex-start; }
+.animation-camera-tools label input[type=number] { width: 64px; min-width: 0; margin-left: auto; }
 .animation-camera-tools button, .animation-particle-tools > button, .animation-sound-tools > button { width: 100%; }
 #animation-camera-add { color: #9fd5f7; }
-#animation-curve-add { width: 100%; }
+:is(#animation-curve-add, #animation-global-interpolation, #animation-global-bake) { width: 100%; }
 #animation-curve-add[hidden] { display: none; }
 .animation-scroll { overflow-x: scroll; overflow-y: auto; min-width: 0; min-height: 28px; flex: 1; contain: paint; color-scheme: dark; }
 .animation-ruler, .animation-row { display: grid; grid-template-columns: 220px var(--animation-timeline-width, 618px); width: max-content; }
@@ -143,6 +146,7 @@ body.animation-active #main-content { bottom: var(--animation-panel-height, 360p
 .animation-key.disconnected { border-style: dashed; background: #252528; }
 .animation-key.disconnected.selected { background: #70c7ff; }
 .animation-key.curved { border-radius: 50%; }
+.animation-key.muted { opacity: .35; }
 .animation-event-bar { position: absolute; top: 5px; height: 18px; min-width: 6px; box-sizing: border-box; padding: 0; border: 1px solid #82a1b5; border-radius: 3px; background: #4d6b7e; cursor: grab; touch-action: none; }
 .animation-event-bar.selected { border-color: #b8e4ff; background: #70c7ff; }
 .animation-event-bar-end { position: absolute; top: 0; right: 0; width: 6px; height: 100%; cursor: ew-resize; }
@@ -183,7 +187,7 @@ body.animation-active #main-content { bottom: var(--animation-panel-height, 360p
   .animation-timing { grid-column: 2; grid-row: 1; }
   .animation-transport { grid-column: 1 / -1; grid-row: 2; }
 }
-@container (max-width: 1000px) {
+@container (max-width: 1200px) {
   .animation-toolbar button[data-icon]:not(#animation-add) { font-size: 0; padding-inline: 6px; }
   .animation-toolbar button[data-icon]:not(#animation-add)::before { margin-right: 0; }
 }

@@ -38,8 +38,7 @@ export function initAnimationClipControls(selection: () => Set<string>, edit: (a
             <p>시점은 재생 시작부터 센 현재 동작의 틱입니다. 지정 시점에서는 각 배치를 한 번씩, 일정 간격에서는 반복 구간(예 0-100,200) 안에서 간격마다 재생하며, 그 밖에서는 원래 동작을 따릅니다. 타임라인의 동작 행을 두 번 클릭해도 배치할 수 있습니다.</p>
             <p>각 동작의 속도·반복 규칙으로 함께 재생합니다. 파츠가 겹치면 목록 아래쪽 동작이 우선합니다.</p>
             </section>
-        </div></details>
-        <label class="animation-shared-tick" title="내보내기 창의 공유 틱 오차(블록)로 파츠를 함께 갱신할 때 게임에서 보일 움직임을 미리 봅니다. 내보내기 품질이 커스텀이고 같은 움직임 합치기와 공유 틱 오차가 켜져 있을 때만 달라집니다."><input id="animation-shared-tick-preview" type="checkbox">공유 틱 오차 시뮬레이션</label>`;
+        </div></details>`;
     const picker = element.querySelector<HTMLSelectElement>('#animation-clip')!;
     const name = element.querySelector<HTMLInputElement>('#animation-clip-name')!;
     const layers = element.querySelector<HTMLElement>('#animation-layers')!;

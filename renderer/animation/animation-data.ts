@@ -22,7 +22,9 @@ export type AnimationKey = { tick: number; transform: AnimationTransform; curve?
     values?: Partial<Record<AnimationChannel, AnimationVector>>; pre?: Partial<Record<AnimationChannel, AnimationVector>>;
     handles?: Partial<Record<AnimationChannel, KeyHandles>>;
     /** Null tracks: IK on or off from this key until the next key that sets it; switching off fades out until the chain bones' next key; before the first, the null's own setting. */
-    ik?: boolean };
+    ik?: boolean;
+    /** Switched off in the timeline: kept in the clip but left out of what plays (preview, export) until switched back on. */
+    disabled?: boolean };
 // Item name of the camera object's default model, drawn from the lucide camera glyph (pbde/camera-item-assets.ts).
 export const animationCameraItem = 'pde:camera';
 /** bone and null tracks move armature bones and null objects (renderer/rig). */
@@ -53,7 +55,11 @@ export type SoundSourceName = typeof soundSources[number];
 export type AnimationSound = { tick: number; sound: string; source: SoundSourceName; pos: [number, number, number]; volume: number; pitch: number; minVolume: number; attach?: string };
 export type AnimationClip = { id?: string; name?: string; duration: number; tickRate?: number; tracks: AnimationTrack[]; particles?: AnimationParticle[]; sounds?: AnimationSound[];
     loopMode?: 'once' | 'hold' | 'loop'; loopDelay?: number; endTick?: number; transitionTicks?: number; excludedNodes?: string[];
-    layers?: string[]; layerTimings?: AnimationLayerTiming[]; globalInterpolation?: boolean };
+    layers?: string[]; layerTimings?: AnimationLayerTiming[]; globalInterpolation?: boolean;
+    /** The camera object looks at this object's middle instead of turning by its keys (camera-motion.ts). */
+    cameraTarget?: string;
+    /** The camera's position drifts like a handheld camera: at most `amount` blocks, about `frequency` Hz. */
+    handheld?: { amount: number; frequency: number } };
 // The original timeline remains the first clip so old projects retain their data. `camera` is the object the view follows.
 export type AnimationData = AnimationClip & { clips?: AnimationClip[]; activeClip?: string; camera?: string; ik?: AnimationIk[] };
 /** Groups are bones and a group's custom pivot (else its origin) its joint: the `chain` groups above `bone` turn to put its joint on `target`'s. */
@@ -431,6 +437,11 @@ function interpolatePivot(value: Matrix4, pivot: number[] | null | undefined, fr
 }
 
 // With global interpolation a part at rest holds its previous key until the clip's last key before its next one, then interpolates.
+/** The clip as it plays, without switched-off keys; the same clip when none are off. */
+export function playableClip(clip: AnimationClip): AnimationClip {
+    if (!clip.tracks.some(track => track.keys.some(key => key.disabled))) return clip;
+    return { ...clip, tracks: clip.tracks.map(track => ({ ...track, keys: track.keys.filter(key => !key.disabled) })).filter(track => track.keys.length) };
+}
 export function clipKeyTicks(clip: AnimationClip | undefined): number[] | undefined {
     if (!clip?.globalInterpolation) return undefined;
     const excluded = new Set(clip.excludedNodes);
@@ -640,6 +651,8 @@ export function putKey(track: AnimationTrack, tick: number, matrix: Matrix4, bas
     if (index < 0) track.keys.push(key);
     else {
         const existing = track.keys[index];
+        // A pose recorded on a switched-off key turns it back on so the edit shows.
+        delete existing.disabled;
         if (channels && existing.channels) existing.channels = [...new Set([...existing.channels, ...channels])];
         else if (!channels) delete existing.channels;
         existing.transform = key.transform;
@@ -700,6 +713,10 @@ function validateAnimationClip(value: any, objects: Set<string>, groups: Set<str
         || ['loopDelay', 'endTick', 'transitionTicks'].some(name => value[name] !== undefined && (!Number.isSafeInteger(value[name]) || value[name] < 0))
         || value.excludedNodes !== undefined && (!Array.isArray(value.excludedNodes) || new Set(value.excludedNodes).size !== value.excludedNodes.length
             || value.excludedNodes.some(id => !objects.has(id) && !groups.has(id) && !rig.has(id)))) throw new Error('잘못된 애니메이션 설정입니다.');
+    if (value.cameraTarget !== undefined && !objects.has(value.cameraTarget)
+        || value.handheld !== undefined && (!value.handheld || typeof value.handheld !== 'object' || Object.keys(value.handheld).some(name => !['amount', 'frequency'].includes(name))
+            || typeof value.handheld.amount !== 'number' || !(value.handheld.amount > 0 && value.handheld.amount <= 2)
+            || typeof value.handheld.frequency !== 'number' || !(value.handheld.frequency >= .1 && value.handheld.frequency <= 8))) throw new Error('잘못된 카메라 설정입니다.');
     if (value.particles !== undefined) {
         if (!Array.isArray(value.particles)) throw new Error('잘못된 파티클 목록입니다.');
         value.particles.forEach(checkAnimationParticle);
@@ -749,6 +766,7 @@ function validateAnimationClip(value: any, objects: Set<string>, groups: Set<str
                 || !/^(data:image\/png;base64,|https?:\/\/)/.test(key.texture))) throw new Error('잘못된 키프레임 텍스처입니다.');
             if (key.curve !== undefined && !validAnimationCurve(key.curve)) throw new Error('잘못된 키프레임 곡선입니다.');
             if (key.ik !== undefined && (typeof key.ik !== 'boolean' || track.type !== 'null')) throw new Error('잘못된 IK 키입니다.');
+            if (key.disabled !== undefined && typeof key.disabled !== 'boolean') throw new Error('잘못된 키프레임 비활성 값입니다.');
             const t = key.transform;
             // Inverting affine transforms can leave roundoff in the homogeneous row.
             if (Array.isArray(t) ? !vector(t, 16) || t.slice(12).some((component, index) => Math.abs(component - (index === 3 ? 1 : 0)) > 1e-8)

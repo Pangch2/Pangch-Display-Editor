@@ -82,7 +82,7 @@ export function fabrik(points: Vector3[], goal: Vector3, pole?: Vector3, passes 
 }
 
 /** An IK null's chain, source first, when its target bone sits under its source bone. */
-function nullIkChain(pose: AnimationPose, point: RigNull): string[] | undefined {
+export function nullIkChain(pose: AnimationPose, point: RigNull): string[] | undefined {
     const chain: string[] = [];
     for (let id: string | null | undefined = point.ikTarget; id; id = pose.get(id)?.parent) {
         chain.unshift(id);

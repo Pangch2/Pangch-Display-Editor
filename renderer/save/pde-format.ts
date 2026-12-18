@@ -288,6 +288,7 @@ export function* validatePdeProjectSteps(project: any): Generator<void, void> {
                 for (const event of [clip.particles, clip.sounds].flatMap(list => Array.isArray(list) ? list as { attach?: unknown }[] : [])) {
                     if (typeof event?.attach === 'number') event.attach = resolve(event.attach);
                 }
+                if (clip.cameraTarget !== undefined) clip.cameraTarget = resolve(clip.cameraTarget);
             }
             if (state.animation.camera !== undefined) state.animation.camera = resolve(state.animation.camera);
             if (state.animation.ik !== undefined) {
@@ -432,7 +433,8 @@ export function* encodePdeProjectSteps(project: PdeProject): Generator<void, Uin
     const rigIds = new Set(rig?.armatures.flatMap(armature => [...armature.bones, ...armature.nulls].map(node => node.id)));
     const saveEvent = <T extends { attach?: string }>(event: T) => event.attach === undefined || rigIds.has(event.attach) ? event : { ...event, attach: reference(event.attach) };
     const saveClip = (clip: AnimationClip) => ({ ...clip, tracks: clip.tracks.map(track => ({ ...track, id: rigIds.has(track.id) ? track.id : reference(track.id) })),
-        excludedNodes: clip.excludedNodes?.map(id => rigIds.has(id) ? id : reference(id)), particles: clip.particles?.map(saveEvent), sounds: clip.sounds?.map(saveEvent) });
+        excludedNodes: clip.excludedNodes?.map(id => rigIds.has(id) ? id : reference(id)), particles: clip.particles?.map(saveEvent), sounds: clip.sounds?.map(saveEvent),
+        cameraTarget: clip.cameraTarget === undefined ? undefined : reference(clip.cameraTarget) });
     const savedAnimation = animation && indexed ? { ...animation, ...saveClip(animation), clips: animation.clips?.map(saveClip),
         camera: animation.camera === undefined ? undefined : reference(animation.camera),
         ik: animation.ik?.map(entry => ({ ...entry, bone: reference(entry.bone), target: reference(entry.target) })) } : animation;

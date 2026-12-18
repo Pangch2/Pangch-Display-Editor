@@ -2,7 +2,8 @@ import { Matrix4 } from 'three/webgpu';
 import { loadedObjectGroup as root } from '../load-project/display/display-instancing';
 import type { GroupData } from '../controls/grouping/group';
 import { currentSelection } from '../controls/selection/select';
-import { animationData, animationPoseAt, animationSession, captureAnimationSnapshot, previewAnimation, recordAnimationTransform, restoreAnimationSnapshot } from '../animation/animation-state';
+import { animationData, animationPoseAt, animationSession, captureAnimationSnapshot, previewAnimation, recordAnimationTransform, restoreAnimationSnapshot,
+    type AnimationSnapshot } from '../animation/animation-state';
 import { putIkKey, sampleIk } from '../animation/animation-data';
 import { recordStateChange, refreshHistory } from '../controls/undo-redo/scene-history';
 import { matchesPointerShortcut, matchesShortcut } from '../controls/input/shortcuts';
@@ -13,7 +14,7 @@ import { addRigArmature, addRigBone, addRigIk, addRigNull, autoRigWeights, bindR
     setRigWeight, unbindRigObjects, type RigArmature, type RigBone, type RigNull, type Vec3 } from '../rig/rig-data';
 import { beginRigEdit, editRig, type RigEdit } from '../rig/rig-edit';
 import { rigJointPreviewEnabled, setRigJointPreview } from '../rig/rig-joint-preview';
-import { rigIkSyncPositions } from '../rig/rig-pose';
+import { nullIkChain, rigIkSyncPositions } from '../rig/rig-pose';
 import { isBoneMode, rigEditAction, rigOverlayMode, rigPickFilter, selectRigNode, selectRigNodes, selectedRigNode, selectedRigNodes, selectedRigTops, setBoneMode,
     setRigOverlayMode, setRigPickFilter, rigIkPreview, setRigIkPreview, type RigOverlayMode, type RigPickFilter } from '../rig/rig-view';
 
@@ -465,10 +466,7 @@ function keyIk(point: RigNull, on: boolean): void {
     let track = data.tracks.find(entry => entry.id === point.id);
     if (!track) data.tracks.push(track = { type: 'null', id: point.id, keys: [] });
     putIkKey(track, session.tick, on, base.matrix);
-    previewAnimation(root);
-    const notify = () => window.dispatchEvent(new Event('pde:animation-changed'));
-    recordStateChange({ before, after: captureAnimationSnapshot(root)!, apply: state => restoreAnimationSnapshot(root, state), refresh: () => { refreshHistory(root); notify(); } });
-    notify();
+    commitAnimationEdit(before);
 }
 
 /**
@@ -478,14 +476,37 @@ function keyIk(point: RigNull, on: boolean): void {
 function syncIk(point: RigNull): void {
     const before = captureAnimationSnapshot(root), session = animationSession(root);
     if (!before || !session.enabled) return;
-    const free = { armatures: rigData(root).armatures.map(armature => ({ ...armature, weights: {},
-        nulls: armature.nulls.map(entry => entry === point ? { ...entry, ikTarget: undefined } : entry) })) };
-    const places = rigIkSyncPositions(animationPoseAt(root, session.tick, free), point);
+    const places = rigIkSyncPositions(animationPoseAt(root, session.tick, withoutIk(point)), point);
     if (!places.size) return;
     // Bones and nulls are keyed from their shown pose, as a gizmo move keys them.
     const posed: Map<string, number[]> = root.userData.rigPose ??= new Map();
     for (const [id, at] of places) posed.set(id, new Matrix4().fromArray(before.pose.get(id)!.matrix).setPosition(at).toArray());
     recordAnimationTransform(root, before, places.keys(), ['translation']);
+    commitAnimationEdit(before);
+}
+
+/**
+ * Animation mode: keys the chain's bone rotations as the IK solves them at this tick, so switching it off (before or after) keeps the pose
+ * and the chain can be posed on from there by its bones.
+ */
+function bakeIk(point: RigNull): void {
+    const before = captureAnimationSnapshot(root), session = animationSession(root);
+    if (!before || !session.enabled) return;
+    const free = animationPoseAt(root, session.tick, withoutIk(point)), chain = nullIkChain(free, point);
+    if (!chain) return;
+    // Recorded as if the chain had moved from where its keys alone put it, the IK's turn lands in the bones' keys (and only theirs).
+    const keyed: AnimationSnapshot = { ...before, pose: new Map(before.pose) };
+    for (const id of chain) keyed.pose.set(id, free.get(id)!);
+    recordAnimationTransform(root, keyed, [], ['rotation']);
+    commitAnimationEdit(before);
+}
+
+/** The rig with this IK left out, so its chain stands as its bone keys pose it (weights dropped: only bones and nulls are read). */
+const withoutIk = (point: RigNull) => ({ armatures: rigData(root).armatures.map(armature => ({ ...armature, weights: {},
+    nulls: armature.nulls.map(entry => entry === point ? { ...entry, ikTarget: undefined } : entry) })) });
+
+/** Shows and records an animation edit made since `before` as one undo step. */
+function commitAnimationEdit(before: AnimationSnapshot): void {
     previewAnimation(root);
     const notify = () => window.dispatchEvent(new Event('pde:animation-changed'));
     recordStateChange({ before, after: captureAnimationSnapshot(root)!, apply: state => restoreAnimationSnapshot(root, state), refresh: () => { refreshHistory(root); notify(); } });
@@ -515,14 +536,19 @@ function renderIk(): void {
             pole.onclick = () => selectRigNode(point.ikPole!);
             row.append(pole);
         }
+        row.append(chain);
         if (animating()) {
-            const sync = document.createElement('button');
+            const buttons = document.createElement('span'), sync = document.createElement('button'), bake = document.createElement('button');
+            buttons.className = 'bone-ik-sync';
             Object.assign(sync, { type: 'button', textContent: '동기화',
                 title: '현재 틱에서 이 IK 없이 본 키대로 선 자세에 맞춰 IK Null(끝 본 관절)과 폴(굽는 쪽)을 옮겨 키를 넣습니다. IK를 켜도 자세가 그대로라 이어서 IK Null로 조작할 수 있습니다.' });
             sync.onclick = () => syncIk(point);
-            row.append(sync);
+            Object.assign(bake, { type: 'button', textContent: '현재 자세 동기화',
+                title: '현재 틱에서 IK가 만든 자세대로 체인 본에 회전 키를 넣습니다. IK를 꺼도 자세가 그대로라 이어서 본으로 조작할 수 있습니다.' });
+            bake.onclick = () => bakeIk(point);
+            buttons.append(sync, bake);
+            row.append(buttons);
         }
-        row.append(chain);
         // Edit mode: dropped on the upper or lower half of another IK of its armature, it goes before or after it; IKs solve top to bottom.
         const place = (event: DragEvent) => !draggedIk || draggedIk === point.id || !armature.nulls.some(entry => entry.id === draggedIk) ? undefined
             : event.clientY - row.getBoundingClientRect().top < row.offsetHeight / 2 ? 'before' : 'after';

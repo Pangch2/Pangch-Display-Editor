@@ -32,7 +32,9 @@
 #bone-panel .bone-ik-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; column-gap: 6px; padding: 2px 4px; border-radius: 4px; color: #ddd; }
 #bone-panel .bone-ik-row[aria-selected="true"] { background: #3b4a63; }
 #bone-panel .bone-ik-name { border: 0; background: transparent; padding: 2px 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#bone-panel .bone-ik-row > button:not(.bone-ik-name) { padding: 1px 6px; }
+#bone-panel .bone-ik-row button:not(.bone-ik-name) { padding: 1px 6px; }
+/* Own line under the chain so the long labels never squeeze the IK name. */
+#bone-panel .bone-ik-sync { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 4px 6px; }
 #bone-panel .bone-ik-chain { grid-column: 2 / -1; color: #9a9aa2; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #bone-panel .bone-ik-add { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: end; gap: 6px; padding: 6px; border: 1px dashed #3a3a40; border-radius: 4px; }
 #bone-panel .bone-ik-add output { grid-column: 1 / -1; color: #9a9aa2; }

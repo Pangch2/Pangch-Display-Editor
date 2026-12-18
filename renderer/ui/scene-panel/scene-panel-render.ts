@@ -23,6 +23,15 @@ import { isAnimationCameraHidden, isSceneItemEnabled, setSceneItemEnabled } from
 import { objectDisplayType } from '../../scene-store/object-access';
 import { animationCameraObject } from '../../animation/animation-camera';
 
+const selectedRowsEl = document.getElementById('scene-selected-list');
+// shortcut: lists the first 100 selected rows and counts the rest; page the list if huge selections need picking.
+const maxSelectedRows = 100;
+
+/** Tree rows in the viewport and the pinned selected rows. */
+function sceneRowEls(): HTMLElement[] {
+    return [...scenePanelState.renderedRowEls.values(), ...(selectedRowsEl?.children ?? []) as Iterable<HTMLElement>];
+}
+
 function updateVisibilityToggle(icon: HTMLElement, type: 'group' | 'object', id: string): void {
     const enabled = isSceneItemEnabled(loadedObjectGroup, type, id);
     icon.innerHTML = enabled ? '&#xE0BA;' : '&#xE0BB;';
@@ -44,11 +53,10 @@ function bindVisibilityToggle(icon: HTMLElement, type: 'group' | 'object', id: s
 
 window.addEventListener('pde:scene-visibility-changed', event => {
     const { type, id } = (event as CustomEvent<{ type: 'group' | 'object'; id: string }>).detail;
-    for (const row of scenePanelState.renderedRowEls.values()) {
+    for (const row of sceneRowEls()) {
         if ((type === 'group' ? row.dataset.groupId : row.dataset.uuid) !== id) continue;
         const icon = row.querySelector<HTMLElement>('.scene-icon-right');
         if (icon) updateVisibilityToggle(icon, type, id);
-        break;
     }
 });
 
@@ -200,6 +208,27 @@ function makeGroupRow(row: ScenePanelRow): HTMLElement {
 
 function makeRowElement(row: ScenePanelRow): HTMLElement {
     return row.type === 'group' ? makeGroupRow(row) : makeObjectRow(row);
+}
+
+/** The selected groups and objects, pinned above the tree so a deep or scrolled-away selection can be picked from the top. */
+export function renderSelectedSceneRows(sel = currentSelection as unknown as ScenePanelSelectionState): void {
+    if (!selectedRowsEl) return;
+    const rows = sel.groups?.size || sel.objects?.size
+        ? scenePanelState.visibleRows.filter(row => (row.type === 'group' ? sel.groups : sel.objects)?.has(row.id))
+        : [];
+    const elements = rows.slice(0, maxSelectedRows).map(row => {
+        const el = makeRowElement(row);
+        el.classList.replace('scene-virtual-row', 'selected');
+        el.style.top = '';
+        el.style.paddingLeft = '';
+        return el;
+    });
+    if (rows.length > maxSelectedRows) {
+        elements.push(Object.assign(document.createElement('div'), { className: 'scene-selected-more', textContent: `외 ${rows.length - maxSelectedRows}개` }));
+    }
+    selectedRowsEl.replaceChildren(...elements);
+    selectedRowsEl.hidden = !elements.length;
+    scheduleSceneExtraFit();
 }
 
 export function setSceneGroupsExpanded(groupIds: Iterable<string>, expanded: boolean): boolean {
@@ -385,6 +414,8 @@ function rebuildSceneRows(): void {
     }
 
     scenePanelState.visibleRows = rows;
+    // Visible indexes moved, so the pinned rows are rebuilt with them.
+    renderSelectedSceneRows();
 }
 
 function syncScenePanelSpacerHeight(): void {
@@ -398,9 +429,7 @@ function syncScenePanelSpacerHeight(): void {
 function fitSceneExtraBlocks(): void {
     if (!scenePanelState.scenePanelContentEl?.offsetParent) return;
 
-    const rows = scenePanelState.scenePanelContentEl.querySelectorAll('.scene-object-item, .scene-tree-group') as NodeListOf<HTMLElement>;
-
-    for (const row of rows) {
+    for (const row of sceneRowEls()) {
         const nameEl = row.querySelector('.scene-name') as HTMLElement | null;
         const nameTextEl = row.querySelector('.scene-name-text') as HTMLElement | null;
         const nameDotsEl = row.querySelector('.scene-name-dots') as HTMLElement | null;
@@ -580,7 +609,7 @@ export function renderVisibleSceneRows(): void {
 export function scheduleScenePanelRender(refresh = false): void {
     if (refresh) {
         // Texture changes only affect icons; preserve rows and their fitted labels.
-        for (const el of scenePanelState.renderedRowEls.values()) {
+        for (const el of sceneRowEls()) {
             const icon = el.querySelector<HTMLElement>('.scene-icon');
             if (icon && el.dataset.uuid) updateObjectIcon(icon, el.dataset.uuid);
         }

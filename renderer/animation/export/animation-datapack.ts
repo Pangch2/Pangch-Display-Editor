@@ -312,30 +312,32 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
         `scoreboard players operation @s ${ns}.s = #k ${ns}.m`, `scoreboard players add #live ${ns}.m 1`,
         `execute if score #live ${ns}.m matches 1 run schedule function ${ns}:zz/sweep 20t`]);
     // cutscene/<clip> plays the clip and puts the player nearest the command (@p) in spectator mode, watching an empty item_display
-    // (the camera) that a tp moves along the camera's path each tick; teleport_duration lets the client glide between ticks.
+    // (the camera) that tps move along the camera's path (cameraShots); teleport_duration lets the client glide between them.
     // The camera steps in a slot like a root (k<clip>, its tick in .t). At its end the player gets back its place and game mode.
     // shortcut: a viewer offline at the end stays a spectator holding its .k score, so cutscenes skip it; reset .k by hand for now.
     // shortcut: the client ignores the spectate when the camera starts outside the viewer's entity tracking range (~160 blocks).
-    const view = (value: number) => Math.round(value * 1e4);
-    const angle = (value: number) => Math.round(value * 1e3) / 1e3;
     const offset = (value: number) => value ? `~${value / 1e4}` : '~';
     for (const index of cameras) {
-        const views = baked.clips[index].camera!, end = views.length - 1;
-        const ticks = Array.from({ length: end + 1 }, (_, tick) => tick).filter(tick => tick === end || tick > 0
-            && ([0, 1, 2].some(axis => view(views[tick][axis]) !== view(views[tick - 1][axis])) || [3, 4].some(axis => angle(views[tick][axis]) !== angle(views[tick - 1][axis]))));
+        const views = baked.clips[index].camera!, end = views.length - 1, shots = cameraShots(views);
+        const order = new Map(shots.map((shot, position) => [shot.tick, position])), ticks = [...new Set([...order.keys(), end])];
         for (const tick of ticks) {
-            const [x, y, z, yaw, pitch] = views[tick], last = views[Math.max(0, tick - 1)];
-            const moved = [x, y, z].map((value, axis) => offset(view(value) - view(last[axis])));
-            const turned = angle(yaw) !== angle(last[3]) || angle(pitch) !== angle(last[4]);
-            fn(`k${index}/${tick}`, [...moved.some(part => part !== '~') || turned ? [`execute at @s run tp @s ${moved.join(' ')} ${angle(yaw)} ${angle(pitch)}`] : [],
-                ...tick === end ? [`function ${ns}:zz/stop`] : []]);
+            const position = order.get(tick), shot = position === undefined ? undefined : shots[position];
+            const lines: string[] = [];
+            if (shot) {
+                const [x, y, z, yaw, pitch] = views[shot.aim], last = views[position ? shots[position - 1].aim : 0], next = shots[position! + 1];
+                const moved = [x, y, z].map((value, axis) => offset(view(value) - view(last[axis])));
+                lines.push(moved.every(part => part === '~') ? `rotate @s ${angle(yaw)} ${angle(pitch)}` : `execute at @s run tp @s ${moved.join(' ')} ${angle(yaw)} ${angle(pitch)}`);
+                // A glide set here is the next tp's: ServerEntity sends the move before the entity data.
+                if (next && next.glide !== shot.glide) lines.push(`data modify entity @s teleport_duration set value ${next.glide}`);
+            }
+            fn(`k${index}/${tick}`, [...lines, ...tick === end ? [`function ${ns}:zz/stop`] : []]);
         }
         tree(`k${index}/d`, `${ns}.t`, ticks, tick => `${ns}:k${index}/${tick}`);
         fn(`k${index}`, [`function ${ns}:zz/hold`, `function ${ns}:k${index}/d`]);
         const [x, y, z, yaw, pitch] = views[0], at = [x, y, z].map(value => offset(view(value))).join(' ');
         fn(`zz/q${index}`, [`execute as @p unless score @s ${ns}.k matches 1.. run function ${ns}:zz/view`, `execute unless entity @a[tag=${ns}.w] run return 0`,
             `function ${ns}:zz/p${index}`, `scoreboard players set #q ${ns}.m ${n + index}`,
-            `execute at @s run summon item_display ${at} {Rotation:[${angle(yaw)}f,${angle(pitch)}f],teleport_duration:1,Tags:["${ns}.cam","${ns}.new"]}`,
+            `execute at @s run summon item_display ${at} {Rotation:[${angle(yaw)}f,${angle(pitch)}f],teleport_duration:${shots[0]?.glide ?? 3},Tags:["${ns}.cam","${ns}.new"]}`,
             `execute at @s positioned ${at} as @n[type=item_display,tag=${ns}.new,distance=..0.01] run function ${ns}:zz/cam`]);
         fn(`cutscene/${names[index]}`, onRoot(`zz/q${index}`));
     }
@@ -375,6 +377,49 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
         '파츠가 많은 모델을 여러 개 재생하면 게임 규칙 max_command_sequence_length 를 올려야 할 수 있습니다.',
         '타입이 바뀌는 파츠가 있는 모델은 데이터팩을 다시 내보낸 뒤 다시 소환해 주세요.'].join('\n') + '\n');
     return files;
+}
+
+const view = (value: number) => Math.round(value * 1e4);
+const angle = (value: number) => Math.round(value * 1e3) / 1e3;
+
+/**
+ * The tps that move a cutscene camera along `views` (one per game tick): at `tick` to views[aim], gliding `glide` ticks.
+ * 26.3 sends a display's rotation as a byte (ServerEntity: Mth.packDegrees, 1/256 turn) and its position once it moved 2^-8.5 block,
+ * so a tp goes only where the client would see the view change (a key). Its glide spans the ticks the path took to get there:
+ * a slow turn glides from byte to byte instead of jumping 1.4° at a time, a move glides at least 3 ticks so packets that land in
+ * one client tick drop no step, and a jump between holds (a step key) cuts with no glide. The client glides linearly
+ * (LinearInterpolationHandler), so a tp aims glide - 1 ticks ahead and the view trails the path by one tick whatever the glide.
+ * shortcut: a camera that moves while it turns slowly gets a tp every tick, so it still turns in byte steps; full-precision
+ * rotation (ClientboundEntityPositionSyncPacket, sent when OnGround flips) would fix that.
+ * shortcut: a jump while the camera moves glides 3 ticks instead of cutting.
+ */
+export function cameraShots(views: number[][]): { tick: number; aim: number; glide: number }[] {
+    const end = views.length - 1, packed = (value: number) => Math.floor(angle(value) * 256 / 360);
+    // still: the tp would not move from the tick before (the summon and past the end count as still).
+    const still = (tick: number) => tick < 1 || tick > end || views[tick].every((value, axis) =>
+        axis < 3 ? view(value) === view(views[tick - 1][axis]) : angle(value) === angle(views[tick - 1][axis]));
+    const keys: number[] = [];
+    for (let tick = 1, last = views[0]; tick <= end; tick++) {
+        const next = views[tick];
+        if ((next[0] - last[0]) ** 2 + (next[1] - last[1]) ** 2 + (next[2] - last[2]) ** 2 < 2 ** -17
+            && packed(next[3]) === packed(last[3]) && packed(next[4]) === packed(last[4])) continue;
+        keys.push(tick);
+        last = next;
+    }
+    const shots: { tick: number; aim: number; glide: number }[] = [];
+    let from = 0, sent = -1; // the last tp's key and tick; the summon is tick -1
+    keys.forEach((key, position) => {
+        let start = key - 1;
+        while (start > from && !still(start)) start--;
+        const cut = still(key - 1) && still(key + 1), wanted = key + 1 - (cut ? 0 : Math.min(59, Math.max(3, key - start)));
+        // Too early for the first tick: the next key's tp aims past this one.
+        if (wanted <= sent && keys[position + 1] === key + 1) return;
+        const tick = Math.min(end, Math.max(sent + 1, wanted));
+        shots.push({ tick, aim: key, glide: cut ? 0 : key + 1 - tick });
+        from = key;
+        sent = tick;
+    });
+    return shots;
 }
 
 export function zipAnimationDatapack(files: Map<string, string>): Uint8Array {

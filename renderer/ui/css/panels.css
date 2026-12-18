@@ -156,6 +156,14 @@
   flex-direction: column;
 }
 
+/* Selected groups and objects pinned above the tree; five rows, then it scrolls. */
+#scene-selected-list {
+  flex: none;
+  max-height: 140px;
+  overflow-y: auto;
+  border-bottom: 1px solid #3a3a3e;
+}
+
 #scene-object-scroll {
   flex: 1;
   min-height: 0;

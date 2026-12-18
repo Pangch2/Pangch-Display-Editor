@@ -49,6 +49,7 @@ import { initAnimationParticles, updateAnimationParticles } from './animation/an
 import { updateSoundListener } from './sound/sound-engine';
 import { initHeadPainter, updateHeadPainter } from './ui/head-editor/head-painter';
 import { waitForWelcome } from './ui/dialogs/welcome';
+import './ui/common/pointer-drag-and-drop';
 
 // 전역 변수로 선언
 let scene: Scene;

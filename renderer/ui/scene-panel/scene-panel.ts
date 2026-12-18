@@ -3,7 +3,7 @@ import { matchesShortcut } from '../../controls/input/shortcuts';
 import { handleExpandCollapseShortcut } from '../common/expand-collapse';
 import { scenePanelState } from './scene-panel-state';
 import type { ScenePanelSelectionState } from './scene-panel-types';
-import { beginScenePanelRename, refreshScenePanel, scheduleSceneExtraFit, scheduleScenePanelRender, setSceneGroupsExpanded } from './scene-panel-render';
+import { beginScenePanelRename, refreshScenePanel, renderSelectedSceneRows, scheduleSceneExtraFit, scheduleScenePanelRender, setSceneGroupsExpanded } from './scene-panel-render';
 import { syncScenePanelSelection } from './scene-panel-selection';
 
 if (scenePanelState.scenePanelList) {
@@ -99,8 +99,9 @@ window.addEventListener('keydown', event => {
 });
 window.addEventListener('pde:selection-changed', (e: Event) => {
     if (!scenePanelState.scenePanelList?.offsetParent) return;
-    const customEvent = e as CustomEvent<ScenePanelSelectionState>;
-    syncScenePanelSelection(customEvent.detail ?? (currentSelection as unknown as ScenePanelSelectionState));
+    const sel = (e as CustomEvent<ScenePanelSelectionState>).detail ?? (currentSelection as unknown as ScenePanelSelectionState);
+    syncScenePanelSelection(sel);
+    renderSelectedSceneRows(sel);
 });
 
 export { refreshScenePanel };

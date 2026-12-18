@@ -5,7 +5,7 @@ import { animationCameraObject, animationViewMatrix, isAnimationCameraPreview, s
 import { addDisplayObject, replaceDisplayObjects } from '../load-project/display/mesh-builder';
 import { objectRef } from '../scene-store/object-access';
 import { animationData, animationEventPositionAt, animationProjectData, animationSession, captureAnimationSnapshot, previewAnimation, restoreAnimationSnapshot, placeAnimationCamera,
-    recordAnimationTransform, setAnimationEnabled, syncAnimationTargets, selectAnimationClip, previewAnimationPlayback, previewCamera, captureAnimationPose } from '../animation/animation-state';
+    recordAnimationTransform, optimizeAnimationKeys, retimeAnimationCamera, bakeClipGlobalInterpolation, setAnimationEnabled, syncAnimationTargets, selectAnimationClip, previewAnimationPlayback, previewCamera, captureAnimationPose } from '../animation/animation-state';
 import { animationEasings, animationChannels, animationEndTick, animationLayers, animationPlayback, channelKeys, keyHasChannel, keyCurve, setKeyCurve, keyChannelValues, animationExpression,
     copyKeyChannels, removeKeyChannels, mergeAnimationKey, offsetAnimationChannel, keyTransform, animationTimelineEnd, ticksPerSecond, channelHandles, setKeyHandleType, moveKeyHandle, clipLoopTicks,
     type AnimationChannel, type AnimationClip, type AnimationCurve, type AnimationKey, type AnimationTrack, type AnimationVector } from '../animation/animation-data';
@@ -66,13 +66,15 @@ panel.innerHTML = `<div class="details-resizer animation-resizer" role="separato
             <button id="animation-graph-toggle" type="button" data-icon="&#xE60D;" aria-pressed="false" title="키프레임 / 그래프 보기 전환">그래프</button>
             <button id="animation-graph-overlay" type="button" aria-pressed="false" title="선택한 채널의 X·Y·Z 곡선을 함께 표시 (빨강·초록·파랑)" hidden>XYZ</button>
             <button id="animation-graph-normalize" type="button" aria-pressed="false" title="곡선마다 자기 값 범위를 행 높이에 맞춰 표시" hidden>정규화</button>
-            <button id="animation-global-interpolation" type="button" aria-pressed="false" title="켜면 멈춰 있던 파츠가 이전 키 자세를 유지하다가, 클립 전체에서 다음 키 직전의 마지막 키프레임부터 다음 키까지 보간합니다. 움직이며 도착한 키에서는 멈추지 않고 이어집니다. 끄면 파츠별 이전 키부터 보간합니다.">전체 보간</button>
-            <button id="animation-ghost" type="button" aria-pressed="false" title="1틱 전 자세를 하늘색 외곽선으로 표시합니다. 그 뒤로 움직인 파츠만 보이며 재생 중에는 숨깁니다.">이전 동작</button>
+            <button id="animation-ghost" type="button" data-icon="&#xE20E;" aria-pressed="false" title="1틱 전 자세를 하늘색 외곽선으로 표시합니다. 그 뒤로 움직인 파츠만 보이며 재생 중에는 숨깁니다.">이전 동작</button>
+            <button id="animation-shared-tick-preview" type="button" data-icon="&#xE62A;" aria-pressed="false" title="내보내기 창의 공유 틱 오차(블록)로 파츠를 함께 갱신할 때 게임에서 보일 움직임을 미리 봅니다. 내보내기 품질이 커스텀이고 같은 움직임 합치기와 공유 틱 오차가 켜져 있을 때만 달라집니다.">공유 틱 오차</button>
         </div>
         <div class="animation-actions" role="group" aria-label="키프레임 편집" data-tab="keys">
         <button id="animation-add" type="button" data-icon="&#xE5E2;" title="선택한 파츠의 현재 포즈를 키프레임으로 추가" disabled>키 추가</button>
         <button id="animation-duplicate" type="button" data-icon="&#xE3FD;" disabled>키 복제</button>
         <button id="animation-delete" type="button" data-icon="&#xE18E;" disabled>키 삭제</button>
+        <button id="animation-key-off" type="button" data-icon="&#xE0BB;" aria-pressed="false" disabled>키 끄기</button>
+        <button id="animation-optimize" type="button" data-icon="&#xE357;" title="선택한 키(선택이 없으면 전체 키)를 동작이 그대로인 만큼 지우고, 남은 구간을 베지어 그래프 핸들로 바꿉니다. 채널 선택을 따릅니다." disabled>키 최적화</button>
         <button id="animation-paste-mirrored" type="button" data-icon="&#xE35D;" disabled>반전 붙여넣기</button>
         </div>
         <div class="animation-zoom" role="group" aria-label="타임라인 확대">
@@ -105,6 +107,8 @@ panel.innerHTML = `<div class="details-resizer animation-resizer" role="separato
             <option value="vector">벡터</option><option value="aligned">정렬</option><option value="free">자유</option><option value="mixed" disabled>혼합</option>
         </select></label>
         <button id="animation-curve-add" type="button" title="선택한 구간 곡선의 가장 넓은 간격에 점을 추가합니다. 그래프 선을 더블클릭해도 추가됩니다." hidden disabled>곡선 점 추가</button>
+        <button id="animation-global-interpolation" type="button" aria-pressed="false" title="켜면 멈춰 있던 파츠가 이전 키 자세를 유지하다가, 클립 전체에서 다음 키 직전의 마지막 키프레임부터 다음 키까지 보간합니다. 움직이며 도착한 키에서는 멈추지 않고 이어집니다. 끄면 파츠별 이전 키부터 보간합니다.">전체 보간</button>
+        <button id="animation-global-bake" type="button" title="전체 보간이 만드는 기다림을 키로 옮깁니다. 파츠가 움직이기 시작하는 틱에 이전 자세 키를 넣고 베지어 핸들을 맞춰 동작은 그대로이며, 전체 보간은 켜진 채로 둡니다. 키를 선택하면 그 키로 들어가는 구간만 굳힙니다." hidden>전체 보간 굳히기</button>
     <div class="animation-key-values" hidden><span>선택 키 값</span>
         ${['X', 'Y', 'Z'].map((axis, index) => `<label>${axis} <input class="pde-input" data-animation-axis="${index}" aria-label="키프레임 ${axis} 값 또는 수식" maxlength="1024"></label>`).join('')}
         <label><input id="animation-pre-enabled" type="checkbox">진입 값 분리</label>
@@ -115,6 +119,10 @@ panel.innerHTML = `<div class="details-resizer animation-resizer" role="separato
             <strong>카메라</strong>
             <label title="카메라 오브젝트를 따라 시점을 이동합니다. 끄면 편집 시점으로 돌아갑니다."><input id="animation-camera-preview" type="checkbox">카메라 미리보기</label>
             <button id="animation-camera-add" type="button">카메라 키 추가</button>
+            <button id="animation-camera-retime" type="button" title="카메라 키 사이 시간을 이동 거리에 비례하게 다시 나눠 일정한 속도로 움직입니다. 처음과 마지막 키, 제자리에서 도는 구간은 그대로입니다.">등속 재배치</button>
+            <button id="animation-camera-target" type="button"></button>
+            <label title="카메라 위치만 손으로 든 것처럼 흔듭니다 (회전은 그대로). 0이면 끕니다.">흔들림 <input id="animation-camera-shake" class="pde-input" type="number" min="0" max="2" step="0.01" aria-label="흔들림 크기 (블록)">블록</label>
+            <label title="흔들림의 대략적인 빠르기입니다.">흔들림 속도 <input id="animation-camera-shake-rate" class="pde-input" type="number" min="0.1" max="8" step="0.1" aria-label="흔들림 속도 (Hz)">Hz</label>
             <button id="animation-camera-restore" type="button" title="카메라 오브젝트를 다시 카메라 모양으로 되돌립니다. 위치와 회전은 그대로입니다.">카메라로 되돌리기</button>
         </div>
     </aside>
@@ -129,6 +137,8 @@ const ruler = panel.querySelector<HTMLElement>('[role=slider]')!;
 const timelineScroll = panel.querySelector<HTMLElement>('.animation-scroll')!;
 const rows = panel.querySelector<HTMLElement>('.animation-rows')!;
 const deleteButton = panel.querySelector<HTMLButtonElement>('#animation-delete')!;
+const keyOffButton = panel.querySelector<HTMLButtonElement>('#animation-key-off')!;
+const optimizeButton = panel.querySelector<HTMLButtonElement>('#animation-optimize')!;
 const addButton = panel.querySelector<HTMLButtonElement>('#animation-add')!;
 const cameraAddButton = panel.querySelector<HTMLButtonElement>('#animation-camera-add')!;
 const cameraRestoreButton = panel.querySelector<HTMLButtonElement>('#animation-camera-restore')!;
@@ -145,6 +155,27 @@ cameraRestoreButton.onclick = () => {
     });
 };
 const cameraPreviewInput = panel.querySelector<HTMLInputElement>('#animation-camera-preview')!;
+const cameraRetimeButton = panel.querySelector<HTMLButtonElement>('#animation-camera-retime')!;
+const cameraTargetButton = panel.querySelector<HTMLButtonElement>('#animation-camera-target')!;
+const cameraShakeInput = panel.querySelector<HTMLInputElement>('#animation-camera-shake')!;
+const cameraShakeRateInput = panel.querySelector<HTMLInputElement>('#animation-camera-shake-rate')!;
+cameraRetimeButton.onclick = () => editAnimation(() => {
+    if (!retimeAnimationCamera(root)) throw new Error('다시 나눌 카메라 이동 구간이 없습니다 (키 3개 이상, 이동하는 구간 필요).');
+    setSelectedKeys([]);
+});
+cameraTargetButton.onclick = () => editAnimation(() => {
+    const clip = animationData(root)!;
+    if (clip.cameraTarget) { delete clip.cameraTarget; return; }
+    const ids = [...selectionIds].filter(id => id !== animationCameraObject(root) && objectRef(root, id));
+    if (ids.length !== 1) throw new Error('카메라가 바라볼 오브젝트를 하나만 선택하세요.');
+    clip.cameraTarget = ids[0];
+});
+for (const input of [cameraShakeInput, cameraShakeRateInput]) input.onchange = () => editAnimation(() => {
+    const clip = animationData(root)!, amount = Number(cameraShakeInput.value), frequency = Number(cameraShakeRateInput.value);
+    if (!(amount > 0)) { delete clip.handheld; return; }
+    if (!(amount <= 2 && frequency >= .1 && frequency <= 8)) throw new Error('흔들림은 0~2블록, 속도는 0.1~8Hz여야 합니다.');
+    clip.handheld = { amount, frequency };
+});
 cameraAddButton.onclick = () => {
     cancelScrub?.();
     void enqueue(async () => {
@@ -161,11 +192,15 @@ cameraAddButton.onclick = () => {
             window.dispatchEvent(new CustomEvent('pde:object-renamed', { detail: { key: `object:${id}`, value: '카메라' } }));
             recordCreationChange(root, { groups: new Set(), objects: new Map([[ref.mesh, new Set([ref.instanceId])]]) }, beforeUi);
         }
-        const before = captureAnimationSnapshot(root)!;
+        const before = captureAnimationSnapshot(root)!, tick = animationSession(root).tick;
+        const keyed = animationData(root)?.tracks.some(track => track.id === id && track.keys.some(key => key.tick === tick));
         try {
             root.userData.animation.camera = id;
             placeAnimationCamera(root, id, view);
             recordAnimationTransform(root, before, [id]);
+            // A new camera key glides through its neighbors (auto Bezier handles) instead of turning a corner there.
+            const key = !keyed && animationData(root)?.tracks.find(track => track.id === id)?.keys.find(key => key.tick === tick);
+            if (key) { setKeyCurve(key, 'all', 'bezier'); key.handles = { translation: { type: 'auto' }, rotation: { type: 'auto' } }; }
             setSelectedKeys([{ id, tick: animationSession(root).tick }]);
             recordKeyEdit(before); panel.focus();
         } catch (error) { restoreAnimationSnapshot(root, before); changed(); throw error; }
@@ -198,6 +233,7 @@ const pauseButton = panel.querySelector<HTMLButtonElement>('#animation-pause')!;
 const nextKeyButton = panel.querySelector<HTMLButtonElement>('#animation-next-key')!;
 const graphButton = panel.querySelector<HTMLButtonElement>('#animation-graph-toggle')!;
 const globalInterpolationButton = panel.querySelector<HTMLButtonElement>('#animation-global-interpolation')!;
+const globalBakeButton = panel.querySelector<HTMLButtonElement>('#animation-global-bake')!;
 const ghostButton = panel.querySelector<HTMLButtonElement>('#animation-ghost')!;
 let ghostShown = localStorage.getItem('pdeAnimationGhost') === 'true';
 ghostButton.setAttribute('aria-pressed', String(ghostShown));
@@ -336,9 +372,10 @@ const clipControls = initAnimationClipControls(() => selectionIds, action => edi
     });
 });
 header.querySelector('.animation-controls')!.prepend(clipControls.element);
-const sharedTickInput = clipControls.element.querySelector<HTMLInputElement>('#animation-shared-tick-preview')!;
-sharedTickInput.onchange = () => {
-    const enabled = sharedTickInput.checked;
+const sharedTickButton = panel.querySelector<HTMLButtonElement>('#animation-shared-tick-preview')!;
+sharedTickButton.onclick = () => {
+    const enabled = sharedTickButton.getAttribute('aria-pressed') !== 'true';
+    sharedTickButton.setAttribute('aria-pressed', String(enabled));
     void enqueue(async () => {
         if (!await settle()) return;
         setSharedTickPreview(enabled ? exportPoseError : undefined);
@@ -1019,10 +1056,18 @@ export function syncAnimationPanel(): void {
     const cameraId = animationCameraObject(root);
     cameraRestoreButton.disabled = !cameraId || root.userData.objectNames?.get(cameraId)?.split('[')[0] === animationCameraItem;
     cameraAddButton.title = `현재 시점을 ${session.tick}틱의 카메라 키로 추가 / 같은 틱의 키 갱신 (${getShortcuts('animationCameraKey').join(' / ')})`;
+    const target = data?.cameraTarget;
+    cameraTargetButton.textContent = target ? `바라보기 해제 (${partName(target)})` : '선택 오브젝트 바라보기';
+    cameraTargetButton.title = target ? '카메라가 키의 회전대로 돌게 되돌립니다.' : '선택한 오브젝트의 가운데를 카메라가 계속 바라봅니다. 카메라 키의 회전은 무시됩니다.';
+    cameraTargetButton.setAttribute('aria-pressed', String(!!target));
+    for (const control of [cameraRetimeButton, cameraTargetButton, cameraShakeInput, cameraShakeRateInput]) control.disabled = !cameraId;
+    if (document.activeElement !== cameraShakeInput) cameraShakeInput.value = String(data?.handheld?.amount ?? 0);
+    if (document.activeElement !== cameraShakeRateInput) cameraShakeRateInput.value = String(data?.handheld?.frequency ?? 2);
     if (visibilityChanged) window.dispatchEvent(new Event('resize'));
     if (!session.enabled) { syncAnimationGhost(); return; }
     graphButton.setAttribute('aria-pressed', String(graphMode));
     globalInterpolationButton.setAttribute('aria-pressed', String(!!data!.globalInterpolation));
+    globalBakeButton.hidden = !data!.globalInterpolation;
     panel.classList.toggle('animation-graph-active', graphMode);
     for (const tab of tabButtons) tab.setAttribute('aria-selected', String(tab.dataset.timelineTab === timelineTab));
     panel.dataset.timelineTab = timelineTab;
@@ -1032,6 +1077,7 @@ export function syncAnimationPanel(): void {
     graphButton.title = '키프레임 / 그래프 보기 전환';
     duplicateButton.title = `선택한 키 복제 (${getShortcuts('duplicate').join(' / ')})`;
     deleteButton.title = `선택한 키 삭제 (${getShortcuts('deleteSelection').join(' / ')})`;
+    keyOffButton.title = '선택한 키를 잠시 끄기 / 다시 켜기 (꺼진 키는 남아 있지만 미리보기·내보내기에서 빠집니다)';
     mirroredPasteButton.title = `복사한 키를 좌우 반전해 붙여넣기 (${getShortcuts('animationPasteMirrored').join(' / ')})`;
     syncAnimationTime();
     const tracks = new Map(data!.tracks.map(track => [track.id, track]));
@@ -1149,9 +1195,12 @@ function renderAnimationRows(tracks: Map<string, AnimationTrack>): void {
     renderVisibleAnimationRows();
     deleteButton.disabled = !selectedKeys.size;
     duplicateButton.disabled = !selectedKeys.size;
+    optimizeButton.disabled = ![...tracks.values()].some(track => track.keys.length > 2);
     const rigNodes = rigNodeIds(root);
     addButton.disabled = ![...selectionIds].some(id => refs.has(id) || groups.has(id) || rigNodes.has(id));
     const entries = selectedKeyEntries();
+    keyOffButton.disabled = !entries.length;
+    keyOffButton.setAttribute('aria-pressed', String(entries.length > 0 && entries.every(({ key }) => key.disabled)));
     selectionCount.textContent = `키 ${entries.length}개 선택`;
     const curves = new Set(entries.filter(({ track, key }) => visibleKeys(track).indexOf(key) > 0).map(({ key }) => {
         const curve = keyCurve(key, editChannel());
@@ -1297,6 +1346,7 @@ function renderVisibleAnimationRows(): void {
                 };
             }
             marker.setAttribute('aria-label', `${label.textContent} ${key.tick}틱 키프레임${graph ? ` · ${channelSelect.selectedOptions[0].textContent} ${graph.axes.length > 1 ? `${'XYZ'[axis]} ` : ''}${Number(graph.value(key, axis).toFixed(4))}${graph.channel === 'all' ? '%' : ''}` : ''}`);
+            if (key.disabled) { marker.classList.add('muted'); marker.title += ' · 꺼진 키'; }
             marker.classList.toggle('selected', selectedKeys.get(id)?.has(key.tick) ?? false);
             marker.setAttribute('aria-pressed', String(marker.classList.contains('selected')));
             if (!graph) marker.onpointerdown = event => beginKeyDrag(event, id, key.tick);
@@ -1479,6 +1529,11 @@ globalInterpolationButton.onclick = () => editAnimation(() => {
     const clip = animationData(root)!;
     clip.globalInterpolation = !clip.globalInterpolation || undefined;
 });
+globalBakeButton.onclick = () => editAnimation(() => {
+    const { baked, left } = bakeClipGlobalInterpolation(root, selectedKeys.size ? selectedKeys : undefined);
+    // Nothing baked leaves the clip as it was; throwing skips the empty undo step and says why.
+    if (!baked) throw new Error(left ? `굳힐 수 있는 구간이 없습니다. ${left}개 구간은 수식 값·따로 키한 채널 등으로 전체 보간에 맡겨 둡니다.` : '굳힐 전체 보간 구간이 없습니다.');
+});
 panel.querySelector<HTMLButtonElement>('#animation-fit')!.onclick = () => {
     setTimelineZoom(Math.max(1, timelineScroll.clientWidth - 258) / Math.max(20, lastKeyTick), 0);
     timelineScroll.scrollLeft = 0;
@@ -1574,6 +1629,26 @@ deleteButton.onclick = () => void enqueue(async () => {
     const after = captureAnimationSnapshot(root)!;
     recordStateChange({ before, after, apply: state => restoreAnimationSnapshot(root, state), refresh: () => { refreshHistory(root); changed(); } });
     changed(); panel.focus();
+});
+
+keyOffButton.onclick = () => void enqueue(async () => {
+    if (!await settle()) return;
+    const keys = selectedKeyEntries().map(({ key }) => key);
+    if (!keys.length) return;
+    const before = captureAnimationSnapshot(root)!, off = keys.some(key => !key.disabled);
+    for (const key of keys) if (off) key.disabled = true; else delete key.disabled;
+    previewAnimation(root);
+    const after = captureAnimationSnapshot(root)!;
+    recordStateChange({ before, after, apply: state => restoreAnimationSnapshot(root, state), refresh: () => { refreshHistory(root); changed(); } });
+    changed(); panel.focus();
+});
+
+optimizeButton.onclick = () => editAnimation(() => {
+    const channel = editChannel();
+    // Nothing removed leaves the clip as it was; throwing skips the empty undo step and says why.
+    if (!optimizeAnimationKeys(root, channel === 'all' ? animationChannels : [channel], selectedKeys.size ? selectedKeys : undefined)) {
+        throw new Error('동작을 바꾸지 않고 지울 수 있는 키가 없습니다.');
+    }
 });
 
 async function duplicateKeys(): Promise<void> {
@@ -1793,7 +1868,8 @@ timelineScroll.addEventListener('wheel', event => {
     zoomAnchor.scrollLeft = timelineScroll.scrollLeft;
 }, { passive: false });
 window.addEventListener('pde:selection-changed', (event: CustomEvent) => {
-    selectionIds = new Set([...event.detail?.groups ?? [], ...event.detail?.objects ?? [], ...event.detail?.rig ?? []]);
+    // Display-side dispatches (gizmo refresh after undo/scene updates, head painter) carry no rig field; bones stay as rig-view holds them.
+    selectionIds = new Set([...event.detail?.groups ?? [], ...event.detail?.objects ?? [], ...event.detail?.rig ?? selectedRigNodes()]);
     selectionPrimary = event.detail?.primary ?? null;
     for (const id of selectedKeys.keys()) if (!selectionIds.has(id)) selectedKeys.delete(id);
     syncAnimationPanel();
