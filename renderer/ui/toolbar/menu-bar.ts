@@ -5,6 +5,7 @@ import { openNewProjectDialog } from '../dialogs/new-project';
 import { openExport, openSummonCommand } from '../dialogs/summon-command';
 import { openAnimationExport } from '../dialogs/animation-export';
 import { openAnimationFileExport } from '../dialogs/animation-file-export';
+import { openGoogleDrive } from '../dialogs/google-drive';
 import { openUserGuide } from '../dialogs/user-guide';
 
 const menuBar = document.querySelector<HTMLElement>('.menu-bar-items')!;
@@ -78,7 +79,7 @@ fileInput.addEventListener('change', () => {
 });
 const fileActions = {
     new: openNewProjectDialog, newTab: addProject, open: () => fileInput.click(), save: saveProject,
-    saveAs: () => saveProject(true), export: openExport
+    saveAs: () => saveProject(true), drive: openGoogleDrive, export: openExport
 };
 for (const button of menuBar.querySelectorAll<HTMLButtonElement>('[data-file-action]')) {
     button.addEventListener('click', () => { void fileActions[button.dataset.fileAction as keyof typeof fileActions](); });

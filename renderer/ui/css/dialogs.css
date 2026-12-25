@@ -465,6 +465,60 @@
   scrollbar-width: thin;
 }
 
+.google-drive-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.google-drive-row[hidden] {
+  display: none;
+}
+
+.google-drive-row > :first-child {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.google-drive-row > button {
+  flex: none;
+}
+
+#google-drive-list {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow: auto;
+  scrollbar-color: #4a4a50 transparent;
+  scrollbar-width: thin;
+}
+
+#google-drive-list button {
+  flex: none;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+}
+
+#google-drive-list span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+#google-drive-list time {
+  flex: none;
+  color: #aaa;
+}
+
+#google-drive-dialog [role="status"] {
+  min-height: 1.4em;
+  margin: 0;
+}
+
 #animation-export-text {
   flex: 1;
   height: auto;
@@ -1115,6 +1169,11 @@
 
 .settings-range output {
   text-align: right;
+}
+
+.settings-google-account [role="status"] {
+  min-height: 1.4em;
+  margin: 0;
 }
 
 .settings-head-accounts h4 {

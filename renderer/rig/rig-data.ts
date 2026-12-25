@@ -16,7 +16,7 @@ export type RigBone = { id: string; name: string; parent: string | null; origin:
  * `start`/`end` (degrees) are left from an earlier blend toward the fill and no longer used; files keep them.
  */
 export type RigJoint = { start: number; end: number };
-/** A Blockbench null object: never exported; with ikTarget (chain end bone) and ikSource (chain start bone) the chain reaches for it unless ikOff. */
+/** A Blockbench null object: never exported; with ikTarget (chain end bone) and ikSource (chain start bone) the chain reaches for it and its end bone turns with it, unless ikOff. */
 export type RigNull = { id: string; name: string; parent: string | null; position: Vec3; ikTarget?: string; ikSource?: string; ikPole?: string; ikOff?: true; hidden?: true };
 /** keyed: an animation's IK key at this tick, over the null's own setting. */
 export const isNullIkOn = (point: RigNull, keyed?: boolean): boolean => !!point.ikTarget && !!point.ikSource && (keyed ?? !point.ikOff);

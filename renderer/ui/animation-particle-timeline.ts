@@ -49,6 +49,7 @@ export function initAnimationParticleEditor(inspector: HTMLElement, edit: Edit, 
             <div class="animation-particle-options" role="group" aria-label="파티클 옵션"></div>
             <label>붙일 파츠 <select data-particle-attach aria-label="파티클을 붙일 파츠" title="${partSelectTitle}"></select></label>
             ${vectorInputs('pos', '위치')}${vectorInputs('delta', '범위')}
+            <label title="범위 X Y Z를 월드 축 대신 붙인 파츠의 회전을 따라 적용합니다(크기 제외). 파츠가 비스듬하면 데이터팩에는 파티클마다 명령이 하나씩(틱당 최대 256개) 들어갑니다."><input type="checkbox" data-particle-local>범위 로컬 좌표</label>
             <label>속도 <input class="pde-input" data-particle="speed" type="number" min="0" step="any" aria-label="파티클 속도"></label>
             <label>개수 <input class="pde-input" data-particle="count" type="number" min="0" step="1" aria-label="파티클 개수" title="0이면 범위 × 속도 방향으로 1개를 쏩니다."></label>
             <small class="animation-particle-note"></small>
@@ -60,6 +61,7 @@ export function initAnimationParticleEditor(inspector: HTMLElement, edit: Edit, 
     const note = section.querySelector<HTMLElement>('.animation-particle-note')!;
     const optionsBox = section.querySelector<HTMLElement>('.animation-particle-options')!;
     const attach = section.querySelector<HTMLSelectElement>('[data-particle-attach]')!;
+    const local = section.querySelector<HTMLInputElement>('[data-particle-local]')!;
     const addButton = section.querySelector<HTMLButtonElement>('#animation-particle-add')!;
     const particles = () => animationData(root)?.particles ?? [];
     const current = () => selected === undefined ? undefined : particles()[selected];
@@ -101,6 +103,12 @@ export function initAnimationParticleEditor(inspector: HTMLElement, edit: Edit, 
         const particle = current();
         if (!particle) return;
         if (attach.value) particle.attach = attach.value; else delete particle.attach;
+        commit(particle);
+    });
+    local.onchange = () => edit(() => {
+        const particle = current();
+        if (!particle) return;
+        if (local.checked) particle.localDelta = true; else delete particle.localDelta;
         commit(particle);
     });
     for (const input of section.querySelectorAll<HTMLInputElement>('[data-particle]')) {
@@ -188,7 +196,10 @@ export function initAnimationParticleEditor(inspector: HTMLElement, edit: Edit, 
         }
         syncOptions(particle.particle);
         syncPartSelect(attach, parts(), particle.attach);
-        note.textContent = particleRegistrations[particleType(particle.particle)] ? particle.attach ? '위치는 붙인 파츠의 로컬 좌표입니다.' : '위치는 모델 루트 기준(~x ~y ~z)입니다.' : '이 파티클은 미리보기를 지원하지 않습니다. 내보내기에는 포함됩니다.';
+        // The root's axes are the world's, so the option only matters on a part.
+        local.disabled = !particle.attach;
+        local.checked = !!particle.attach && !!particle.localDelta;
+        note.textContent = particleRegistrations[particleType(particle.particle)] ? particle.attach ? `${particle.localDelta ? '위치와 범위는' : '위치는'} 붙인 파츠의 로컬 좌표입니다.` : '위치는 모델 루트 기준(~x ~y ~z)입니다.' : '이 파티클은 미리보기를 지원하지 않습니다. 내보내기에는 포함됩니다.';
     }
 
     // One row per key, in tick order; the attached part's name follows the particle's.

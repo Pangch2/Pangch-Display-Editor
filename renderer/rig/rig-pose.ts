@@ -109,7 +109,15 @@ export function rigIkSyncPositions(pose: AnimationPose, point: RigNull): Map<str
     return places;
 }
 
-function solveNullIk(pose: AnimationPose, children: Map<string, string[]>, point: RigNull): void {
+/** How far a null is turned from its rest pose by itself (its own keys), without what its parent's turn adds. */
+function nullTurn(pose: AnimationPose, rest: Map<string, Matrix4>, id: string): Quaternion {
+    const turnOf = (value: Matrix4) => { const turn = new Quaternion(); value.decompose(new Vector3(), turn, new Vector3()); return turn; };
+    const { matrix, parent } = pose.get(id)!, still = turnOf(rest.get(id)!), above = parent && pose.get(parent), base = parent && rest.get(parent);
+    if (above && base) still.premultiply(turnOf(base).invert()).premultiply(turnOf(new Matrix4().fromArray(above.matrix)));
+    return turnOf(new Matrix4().fromArray(matrix)).multiply(still.invert());
+}
+
+function solveNullIk(pose: AnimationPose, children: Map<string, string[]>, point: RigNull, rest: Map<string, Matrix4>): void {
     const chain = nullIkChain(pose, point), goal = position(pose, point.id);
     if (!chain || !goal) return;
     const weight = pose.get(point.id)?.ikWeight ?? 1, still = new Quaternion();
@@ -119,10 +127,10 @@ function solveNullIk(pose: AnimationPose, children: Map<string, string[]>, point
     const turns: Matrix4[] = [];
     const turn = new Quaternion(), step = new Matrix4(), rotation = new Matrix4(), back = new Matrix4();
     for (let index = 0; index < chain.length; index++) {
-        const above = turns[index - 1] ?? new Matrix4();
-        if (index === chain.length - 1) { turns.push(above); break; }
-        const joint = before[index].clone().applyMatrix4(above), next = before[index + 1].clone().applyMatrix4(above);
-        turn.setFromUnitVectors(next.sub(joint).normalize(), solved[index + 1].clone().sub(solved[index]).normalize());
+        const above = turns[index - 1] ?? new Matrix4(), joint = before[index].clone().applyMatrix4(above);
+        // The end bone rides the chain and takes the null's own turn on top, so a null that is not turned leaves it as keyed.
+        if (index === chain.length - 1) turn.copy(nullTurn(pose, rest, point.id));
+        else turn.setFromUnitVectors(before[index + 1].clone().applyMatrix4(above).sub(joint).normalize(), solved[index + 1].clone().sub(solved[index]).normalize());
         if (weight < 1) turn.slerp(still, 1 - weight);
         step.makeTranslation(joint.x, joint.y, joint.z).multiply(rotation.makeRotationFromQuaternion(turn)).multiply(back.makeTranslation(-joint.x, -joint.y, -joint.z));
         turns.push(step.clone().multiply(above));
@@ -325,7 +333,7 @@ export function applyRigPose(pose: AnimationPose, rig: RigData | undefined, box?
         return members;
     };
     for (const armature of rig.armatures) {
-        const solving = armature.nulls.filter(point => isNullIkOn(point, pose.get(point.id)?.ik));
+        const solving = armature.nulls.filter(point => isNullIkOn(point, pose.get(point.id)?.ik)), rest = rigRestWorlds(armature);
         if (solving.length) {
             const children = new Map<string, string[]>();
             for (const node of [...armature.bones, ...armature.nulls]) {
@@ -334,11 +342,11 @@ export function applyRigPose(pose: AnimationPose, rig: RigData | undefined, box?
                 const list = children.get(parent);
                 if (list) list.push(node.id); else children.set(parent, [node.id]);
             }
-            for (const point of solving) solveNullIk(pose, children, point);
+            for (const point of solving) solveNullIk(pose, children, point, rest);
         }
         const entries = Object.entries(armature.weights);
         if (!entries.length) continue;
-        const rest = rigRestWorlds(armature), skins = new Map<string, number[] | null>(), bones = new Map(armature.bones.map(bone => [bone.id, bone]));
+        const skins = new Map<string, number[] | null>(), bones = new Map(armature.bones.map(bone => [bone.id, bone]));
         // A bone's move from its rest pose; none without a pose or with a flat rest.
         const move = (id: string | null) => {
             const node = id ? pose.get(id) : undefined, base = id ? rest.get(id) : undefined;

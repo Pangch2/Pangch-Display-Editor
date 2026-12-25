@@ -173,7 +173,7 @@ export function rigSelectionBox(): Box3 | undefined {
             const world = new Matrix4().multiplyMatrices(root.matrixWorld, worlds.get(entry.id)!);
             const bone = 'length' in entry ? entry : undefined;
             box.union(new Box3().setFromPoints([new Vector3().applyMatrix4(world), new Vector3(0, bone?.length ?? 0, 0).applyMatrix4(world)])
-                .expandByScalar(bone ? bone.width / 2 : .08));
+                .expandByScalar(bone ? bone.width / 2 : nullSize));
         }
     }
     return box.isEmpty() ? undefined : box;
@@ -219,6 +219,19 @@ function syncGizmo(): void {
 /** Blockbench draws a bone as an octahedron, widest near its origin: the four corners of that widest ring. */
 const boneRing = (bone: RigBone, world: Matrix4) => [[1, 0], [0, 1], [-1, 0], [0, -1]]
     .map(([x, z]) => new Vector3(x * bone.width / 2, bone.length * .15, z * bone.width / 2).applyMatrix4(world));
+
+const nullSize = .08, nullColor = 0xb0b0b0, ikColor = 0xff5c5c;
+/**
+ * A null's handle, turned with it: a box for an IK null, an octahedron for a pole, a cross for any other. Its corners, and whether two of them
+ * (by index) are joined; the cross and the octahedron share their corners, ± along each axis in pairs.
+ */
+function nullHandle(armature: RigArmature, point: RigNull, world: Matrix4): { corners: Vector3[]; joined: (a: number, b: number) => boolean; color: number } {
+    const isIk = !!point.ikTarget && !!point.ikSource, isPole = armature.nulls.some(entry => entry.ikPole === point.id);
+    const corners = isIk ? [0, 1, 2, 3, 4, 5, 6, 7].map(index => new Vector3(index & 1 ? 1 : -1, index & 2 ? 1 : -1, index & 4 ? 1 : -1))
+        : [0, 1, 2, 3, 4, 5].map(index => new Vector3().setComponent(index >> 1, index & 1 ? 1 : -1));
+    return { corners: corners.map(corner => corner.multiplyScalar(nullSize).applyMatrix4(world)), color: isIk || isPole ? ikColor : nullColor,
+        joined: (a, b) => isIk ? [1, 2, 4].includes(a ^ b) : ((a ^ b) === 1) !== isPole };
+}
 
 const raycaster = new Raycaster(), eye = new Vector3(), forward = new Vector3(), inverse = new Matrix4(), box = new Box3(), from = new Vector3(), way = new Vector3();
 const candidates: number[] = [];
@@ -422,8 +435,8 @@ function rebuildLines(): void {
         }
         for (const point of armature.nulls) {
             if (isRigNodeHidden(armature, point)) continue;
-            const center = new Vector3().applyMatrix4(worlds.get(point.id)!), whole = chosen.has(point.id), color = whole ? 0xffffff : 0xb0b0b0, size = .08;
-            for (const axis of [new Vector3(size, 0, 0), new Vector3(0, size, 0), new Vector3(0, 0, size)]) segment(center.clone().sub(axis), center.clone().add(axis), color, whole);
+            const world = worlds.get(point.id)!, center = new Vector3().applyMatrix4(world), whole = chosen.has(point.id), { corners, joined, color } = nullHandle(armature, point, world);
+            corners.forEach((a, index) => corners.slice(0, index).forEach((b, other) => { if (joined(index, other)) segment(b, a, whole ? 0xffffff : color, whole); }));
             const target = point.ikTarget && worlds.get(point.ikTarget);
             if (target) segment(center, new Vector3().applyMatrix4(target), 0x707070, whole);
         }
@@ -456,7 +469,7 @@ const inTriangle = (p: Point, a: Point, b: Point, c: Point) => {
     return !(signs.some(value => value < 0) && signs.some(value => value > 0));
 };
 
-/** The bone or null drawn nearest the pointer, within a few pixels or anywhere on a bone's drawn body. */
+/** The null, else the bone, drawn nearest the pointer, within a few pixels or anywhere on its drawn body. */
 function pick(event: PointerEvent): string | undefined {
     const screen = projector(), worlds = posedWorlds(view!.root), pointer = { x: event.clientX, y: event.clientY };
     let best: string | undefined, distance = Infinity;
@@ -467,9 +480,17 @@ function pick(event: PointerEvent): string | undefined {
         const dx = b.x - a.x, dy = b.y - a.y, length = dx * dx + dy * dy;
         const amount = length ? Math.min(1, Math.max(0, ((pointer.x - a.x) * dx + (pointer.y - a.y) * dy) / length)) : 0;
         const value = Math.hypot(pointer.x - a.x - dx * amount, pointer.y - a.y - dy * amount);
-        // Overlapping bodies go to the bone whose axis is nearest.
-        if (value < distance && (value < 8 || body) && isShownAt(armature, node, from.clone().lerp(to, amount))) { distance = value; best = node.id; }
+        // Overlapping bodies go to the bone whose axis is nearest. A null, a point, gets a wider reach than a bone's line.
+        if (value < distance && (value < (to === from ? 12 : 8) || body) && isShownAt(armature, node, from.clone().lerp(to, amount))) { distance = value; best = node.id; }
     };
+    // An IK null sits on its chain's joint, where a bone's axis is always nearer: a null under the pointer wins over the bones.
+    for (const armature of rigOf(view!.root)) for (const point of armature.nulls) {
+        const world = worlds.get(point.id)!, corners = nullHandle(armature, point, world).corners.map(screen);
+        // The handle's outline on screen: a point inside it is in a triangle of some three corners.
+        const body = corners.every(Boolean) && corners.some((a, i) => corners.slice(0, i).some((b, j) => corners.slice(0, j).some(c => inTriangle(pointer, a!, b!, c!))));
+        consider(armature, point, new Vector3().applyMatrix4(world), undefined, body);
+    }
+    if (best) return best;
     for (const armature of rigOf(view!.root)) {
         for (const bone of armature.bones) {
             const world = worlds.get(bone.id)!, from = new Vector3().applyMatrix4(world), to = new Vector3(0, bone.length, 0).applyMatrix4(world);
@@ -479,7 +500,6 @@ function pick(event: PointerEvent): string | undefined {
                 && ring.some((point, index) => [origin, end].some(apex => inTriangle(pointer, apex, point!, ring[(index + 1) % 4]!)));
             consider(armature, bone, from, to, body);
         }
-        for (const point of armature.nulls) consider(armature, point, new Vector3().applyMatrix4(worlds.get(point.id)!));
     }
     return best;
 }

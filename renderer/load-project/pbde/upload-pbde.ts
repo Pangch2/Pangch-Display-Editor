@@ -8,6 +8,7 @@ import { captureHistoryUiState, recordCreationChange, recordStateChange, refresh
 import { deleteSelectedItems } from '../../controls/grouping/delete';
 import { clear, deleteHistoryContext, setHistoryContext } from '../../controls/undo-redo/undo-redo.js';
 import '../../save/save-project';
+import type { DriveLink } from '../../save/google-drive';
 import { importMcfunctionFiles, openMcfunctionFile } from '../../controls/input/selection-clipboard';
 import { prepareMcfunctionFiles } from '../mcfunction/mcfunction-import';
 import { currentLoadGen } from '../display/display-instancing';
@@ -489,7 +490,7 @@ async function precompileLoadedScene(mode: 'open' | 'merge', fileCount: number):
     }
 }
 
-async function loadpbde(files: File | File[], reuseCurrentProject = false): Promise<void> {
+async function loadpbde(files: File | File[], reuseCurrentProject = false, driveLink?: DriveLink): Promise<void> {
     const fileList = Array.isArray(files) ? files : [files];
     if (fileList.length === 0) return;
     const initialGeneration = currentLoadGen;
@@ -516,8 +517,8 @@ async function loadpbde(files: File | File[], reuseCurrentProject = false): Prom
             } finally { autoSave.resume(project.id); }
             if (generation !== currentLoadGen) return;
             markProjectSaved(project.id);
-            // A .pde opened from disk saves back to itself; anything else asks for a path.
-            window.ipcApi.rememberProjectSavePath?.(project.id, imported.file, (loadedObjectGroup.userData.projectDetails as { name?: string } | undefined)?.name ?? '');
+            // A .pde opened from disk or Google Drive saves back to itself; anything else asks for a path.
+            window.ipcApi.rememberProjectSavePath?.(project.id, imported.file, (loadedObjectGroup.userData.projectDetails as { name?: string } | undefined)?.name ?? '', driveLink);
             window.dispatchEvent(new CustomEvent('pde:active-project-changed', { detail: projects[activeProject].id }));
             updateProjectDetails();
             saveActiveProject();

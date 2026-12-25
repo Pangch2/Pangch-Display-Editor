@@ -1,5 +1,5 @@
 import { loadedObjectGroup as root } from '../load-project/display/display-instancing';
-import { animationData, animationEventPositionAt, animationSession } from '../animation/animation-state';
+import { animationData, animationEventPlacementAt, animationSession } from '../animation/animation-state';
 import { checkAnimationSound, soundSources, ticksPerSecond, type AnimationSound, type SoundSourceName } from '../animation/animation-data';
 import { loadSoundEvents, playSoundCommand, preloadSoundEvent, soundEventFiles, soundListenerPosition, type SoundEvents } from '../sound/sound-engine';
 import { openSearchPicker } from './common/search-picker';
@@ -71,7 +71,7 @@ export function initAnimationSoundEditor(inspector: HTMLElement, edit: Edit, see
         void playSoundCommand({ ...sound, position }).catch(report);
     addButton.onclick = () => add(animationSession(root).tick);
     section.querySelector<HTMLButtonElement>('[data-sound-delete]')!.onclick = remove;
-    section.querySelector<HTMLButtonElement>('[data-sound-play]')!.onclick = () => { const sound = current(); if (sound) play(sound, animationEventPositionAt(root, sound)); };
+    section.querySelector<HTMLButtonElement>('[data-sound-play]')!.onclick = () => { const sound = current(); if (sound) play(sound, animationEventPlacementAt(root, sound).pos); };
     attach.onchange = () => edit(() => {
         const sound = current();
         if (!sound) return;

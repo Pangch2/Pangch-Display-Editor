@@ -12,7 +12,7 @@ const keyId = (value: unknown): string => {
   if (typeof value !== 'string' || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(value)) throw new Error('MineSkin 키 ID가 올바르지 않습니다.');
   return value;
 };
-const secureStorage = async () => {
+export const secureStorage = async () => {
   if (!await safeStorage.isAsyncEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) {
     throw new Error('운영체제의 안전한 키 저장소를 사용할 수 없습니다.');
   }

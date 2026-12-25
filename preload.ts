@@ -9,7 +9,7 @@ contextBridge.exposeInMainWorld('ipcApi', {
   setActiveProject: (id: string) => ipcRenderer.send('active-project-changed', id),
   forgetProjectSavePath: (id: string) => ipcRenderer.send('forget-project-save-path', id),
   // The path comes from the File itself, never a string the page chose.
-  rememberProjectSavePath: (id: string, file: File, name: string) => ipcRenderer.send('remember-project-save-path', id, file instanceof File ? webUtils.getPathForFile(file) : '', name),
+  rememberProjectSavePath: (id: string, file: File, name: string, driveLink?: unknown) => ipcRenderer.send('remember-project-save-path', id, file instanceof File ? webUtils.getPathForFile(file) : '', name, driveLink),
   saveProject: (id: string, name: string, data: Uint8Array, saveAs = false) => ipcRenderer.invoke('save-project', id, name, data, saveAs),
   setAutoSaveProjects: (projects: { id: string; name: string; revision: number }[]) => ipcRenderer.send('set-auto-save-projects', projects),
   autoSaveProject: (id: string, name: string, data: Uint8Array, maximum: number) => ipcRenderer.invoke('auto-save-project', id, name, data, maximum),
@@ -23,6 +23,14 @@ contextBridge.exposeInMainWorld('ipcApi', {
   readProjectClipboard: () => ipcRenderer.invoke('read-project-clipboard'),
   readClipboardText: () => ipcRenderer.invoke('read-clipboard-text'),
   getCursorClientPoint: () => ipcRenderer.invoke('get-cursor-client-point'),
+  googleDrive: {
+    state: (projectId: string) => ipcRenderer.invoke('google-drive-state', projectId),
+    login: (projectId: string) => ipcRenderer.invoke('google-drive-login', projectId),
+    cancelLogin: () => ipcRenderer.invoke('google-drive-login-cancel'),
+    logout: () => ipcRenderer.invoke('google-drive-logout'),
+    open: (id: string, name: string) => ipcRenderer.invoke('google-drive-open', id, name),
+    save: (projectId: string, data: Uint8Array, name: string) => ipcRenderer.invoke('google-drive-save', projectId, data, name)
+  },
   headTextures: {
     mineSkinKeys: () => ipcRenderer.invoke('head-mineskin-keys'),
     addMineSkinKey: () => ipcRenderer.invoke('head-mineskin-add'),

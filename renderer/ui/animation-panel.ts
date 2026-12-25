@@ -4,7 +4,7 @@ import { animationCameraItem } from '../animation/animation-data';
 import { animationCameraObject, animationViewMatrix, isAnimationCameraPreview, setAnimationCameraPreview } from '../animation/animation-camera';
 import { addDisplayObject, replaceDisplayObjects } from '../load-project/display/mesh-builder';
 import { objectRef } from '../scene-store/object-access';
-import { animationData, animationEventPositionAt, animationProjectData, animationSession, captureAnimationSnapshot, previewAnimation, restoreAnimationSnapshot, placeAnimationCamera,
+import { animationData, animationEventPlacementAt, animationProjectData, animationSession, captureAnimationSnapshot, previewAnimation, restoreAnimationSnapshot, placeAnimationCamera,
     recordAnimationTransform, optimizeAnimationKeys, retimeAnimationCamera, bakeClipGlobalInterpolation, setAnimationEnabled, syncAnimationTargets, selectAnimationClip, previewAnimationPlayback, previewCamera, captureAnimationPose } from '../animation/animation-state';
 import { animationEasings, animationChannels, animationEndTick, animationLayers, animationPlayback, channelKeys, keyHasChannel, keyCurve, setKeyCurve, keyChannelValues, animationExpression,
     copyKeyChannels, removeKeyChannels, mergeAnimationKey, offsetAnimationChannel, keyTransform, animationTimelineEnd, ticksPerSecond, channelHandles, setKeyHandleType, moveKeyHandle, clipLoopTicks,
@@ -262,10 +262,12 @@ let timelineEnd = 100;
 let followPlayback = true;
 let lastKeyTick = 0;
 let zoomAnchor: { clientX: number; tick: number; scrollLeft: number } | undefined;
-let timelineRows: Array<{ type: 'group' | 'object' | 'bone' | 'null' | 'clip' | 'particles' | 'sounds'; id: string; depth: number; clip?: AnimationClip; animated?: boolean; inheritedAnimation?: boolean }> = [];
+let timelineRows: Array<{ type: 'group' | 'object' | 'armature' | 'bone' | 'null' | 'clip' | 'particles' | 'sounds'; id: string; depth: number; clip?: AnimationClip; animated?: boolean; inheritedAnimation?: boolean; expandable?: boolean }> = [];
 let timelineTracks = new Map<string, AnimationTrack>();
 const renderedRows = new Map<number, HTMLElement>();
 const expandedGroupIds = new Set<string>();
+/** Armatures and bones start unfolded, unlike groups. */
+const collapsedRigIds = new Set<string>();
 let keyCountClip: string | undefined;
 let keyCounts = new Map<string, number>();
 let targetFilter: Set<string> | undefined;
@@ -301,7 +303,7 @@ nameFilterInput.addEventListener('input', () => {
     syncAnimationPanel();
 });
 
-const rigName = (id: string): string | undefined => { const found = findRigNode(root, id); return (found?.bone ?? found?.null)?.name; };
+const rigName = (id: string): string | undefined => { const found = findRigNode(root, id); return (found?.bone ?? found?.null ?? found?.armature)?.name; };
 const partName = (id: string): string => root.userData.groups?.get(id)?.name ?? rigName(id) ?? getObjectLabel(root.userData, id) ?? root.userData.objectNames?.get(id) ?? id;
 function matchesTargetFilter(id: string): boolean {
     if (targetFilter && !targetFilter.has(id)) return false;
@@ -476,7 +478,7 @@ function advancePlayback(now: number): void {
     try {
         const previousTick = session.tick, seconds = playbackStartSeconds + (now - playbackStartedAt) / 1000;
         const finished = previewAnimationPlayback(root, tick, seconds);
-        playAnimationSounds(root.userData.animation, animationData(root), soundSeconds, seconds, sound => animationEventPositionAt(root, sound));
+        playAnimationSounds(root.userData.animation, animationData(root), soundSeconds, seconds, sound => animationEventPlacementAt(root, sound).pos);
         soundSeconds = seconds;
         if (session.tick !== previousTick) animationTimeChanged();
         else notifyAnimationPreview(false);
@@ -1126,11 +1128,22 @@ function expandAddedKeyParents(clip: AnimationClip): void {
     for (const track of clip.tracks) {
         next.set(track.id, track.keys.length);
         if (seeding || track.keys.length <= (keyCounts.get(track.id) ?? 0)) continue;
+        const rig = findRigNode(root, track.id);
+        if (rig) {
+            collapsedRigIds.delete(rig.armature.id);
+            for (let at = (rig.bone ?? rig.null)?.parent; at; at = rig.armature.bones.find(bone => bone.id === at)?.parent) collapsedRigIds.delete(at);
+            continue;
+        }
         const seen = new Set<string>();
         let parent: string | null | undefined = track.type === 'group' ? groups.get(track.id)?.parent : root.userData.objectToGroup?.get(track.id);
         for (; parent && !seen.has(parent); parent = groups.get(parent)?.parent) { seen.add(parent); expandedGroupIds.add(parent); }
     }
     keyCountClip = clipId; keyCounts = next;
+}
+
+function setRowExpanded(id: string, expanded: boolean): void {
+    if (root.userData.groups?.has(id)) { if (expanded) expandedGroupIds.add(id); else expandedGroupIds.delete(id); }
+    else if (expanded) collapsedRigIds.delete(id); else collapsedRigIds.add(id);
 }
 
 function renderAnimationRows(tracks: Map<string, AnimationTrack>): void {
@@ -1166,24 +1179,26 @@ function renderAnimationRows(tracks: Map<string, AnimationTrack>): void {
     for (const entry of root.userData.sceneOrder ?? []) visit(entry.type, entry.id, 0);
     for (const [id, group] of groups) if (!group.parent) visit('group', id, 0);
     for (const id of refs.keys()) visit('object', id, 0);
-    // Bones and nulls follow the scene, nested by bone; a selected one shows even before its first key. A bone shows while a row
-    // under it does, as a group does.
+    // Bones and nulls follow the scene under their armature, nested by bone; a selected one shows even before its first key. A bone or
+    // armature shows while a row under it does, as a group does.
     for (const armature of (root.userData.rig as RigData | undefined)?.armatures ?? []) {
-        const visitRig = (parent: string | null, depth: number): boolean => {
+        const visitRig = (parent: string | null, depth: number, visible: boolean): boolean => {
             let shown = false;
             for (const [type, node] of [...armature.bones.map(bone => ['bone', bone] as const), ...armature.nulls.map(point => ['null', point] as const)]) {
                 if (node.parent !== parent || visited.has(node.id)) continue;
                 visited.add(node.id);
                 const animated = !!tracks.get(node.id)?.keys.length;
-                timelineRows.push({ type, id: node.id, depth, animated });
-                const below = type === 'bone' && visitRig(node.id, depth + 1);
+                const row = { type, id: node.id, depth, animated, expandable: false };
+                if (visible) timelineRows.push(row);
+                const below = row.expandable = type === 'bone' && visitRig(node.id, depth + 1, visible && !collapsedRigIds.has(node.id));
                 if (below || (filtering ? matchesTargetFilter(node.id) && (!keyframesOnlyInput.checked || animated) : animated || selectionIds.has(node.id))) {
                     matchingRows.add(node.id); shown = true;
                 }
             }
             return shown;
         };
-        visitRig(null, 0);
+        timelineRows.push({ type: 'armature', id: armature.id, depth: 0, expandable: true });
+        if (visitRig(null, 1, !collapsedRigIds.has(armature.id))) matchingRows.add(armature.id);
     }
     timelineRows = timelineRows.filter(row => row.type === 'clip' || matchingRows.has(row.id) || !filtering && (row.animated || row.inheritedAnimation));
     // The particle and sound tabs list one row per key instead, in tick order.
@@ -1237,7 +1252,7 @@ function renderVisibleAnimationRows(): void {
     const groups = root.userData.groups ?? new Map();
     for (let index = first; index <= last; index++) {
         if (renderedRows.has(index)) continue;
-        const { type, id, depth, clip, animated } = timelineRows[index];
+        const { type, id, depth, clip, animated, expandable } = timelineRows[index];
         if (type === 'clip' || type === 'particles' || type === 'sounds') {
             const row = type === 'clip' ? renderAnimationLayerRow(clip!, pixelsPerTick, editAnimation, seekTick)
                 : (type === 'particles' ? particleEditor : soundEditor).renderRow(Number(id), pixelsPerTick);
@@ -1255,7 +1270,7 @@ function renderVisibleAnimationRows(): void {
         part.style.paddingLeft = `${10 + depth * 16}px`;
         const label = document.createElement('button'); label.type = 'button';
         label.className = 'animation-part';
-        const rigRow = type === 'bone' || type === 'null';
+        const rigRow = type === 'armature' || type === 'bone' || type === 'null';
         label.textContent = type === 'group' ? groups.get(id).name : rigRow ? rigName(id) ?? id : getObjectLabel(root.userData, id) ?? root.userData.objectNames?.get(id) ?? id;
         label.title = label.textContent;
         label.onclick = event => {
@@ -1265,8 +1280,8 @@ function renderVisibleAnimationRows(): void {
             else if (!(additive && boxSelect && selectPartRange(type, id))) selectPart(type, id, additive || boxSelect);
             syncAnimationPanel(); panel.focus();
         };
-        if (type === 'group') {
-            const expanded = expandedGroupIds.has(id);
+        if (type === 'group' || expandable) {
+            const expanded = rigRow ? !collapsedRigIds.has(id) : expandedGroupIds.has(id);
             const toggle = document.createElement('button'); toggle.type = 'button';
             toggle.className = 'animation-group-toggle scene-toggle';
             toggle.textContent = expanded ? '\uE06D' : '\uE06F';
@@ -1276,7 +1291,7 @@ function renderVisibleAnimationRows(): void {
             toggle.onpointerdown = event => event.stopPropagation();
             toggle.onclick = event => {
                 event.stopPropagation(); cancelScrub?.();
-                if (expandedGroupIds.has(id)) expandedGroupIds.delete(id); else expandedGroupIds.add(id);
+                setRowExpanded(id, !expanded);
                 syncAnimationPanel();
                 rows.querySelector<HTMLButtonElement>(`[data-id="${CSS.escape(id)}"] .animation-group-toggle`)?.focus();
             };
@@ -1882,13 +1897,12 @@ window.addEventListener('keydown', event => {
     if (target?.closest?.('.animation-curve-handle') && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
     if (target?.closest?.('.animation-graph-row .animation-key') && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) return;
     if (!target?.closest?.('.animation-resizer') && handleExpandCollapseShortcut(event, expanded => {
-        const groupIds = [...selectionIds].filter(id => root.userData.groups?.has(id));
-        if (!groupIds.length) return false;
+        // Outside the timeline the keys fold the bone panel's own tree.
+        const inTimeline = !!target?.closest?.('#animation-panel');
+        const ids = [...selectionIds].filter(id => root.userData.groups?.has(id) || inTimeline && timelineRows.some(row => row.expandable && row.id === id));
+        if (!ids.length) return false;
         cancelScrub?.();
-        for (const id of groupIds) {
-            if (expanded) expandedGroupIds.add(id);
-            else expandedGroupIds.delete(id);
-        }
+        for (const id of ids) setRowExpanded(id, expanded);
         syncAnimationPanel();
         return true;
     })) return;
@@ -1968,7 +1982,7 @@ window.addEventListener('pde:before-project-load', (event: CustomEvent<{ isMerge
     nameFilter = ''; nameFilterInput.value = '';
     keyframesOnlyInput.checked = true;
     copiedKeys = [];
-    expandedGroupIds.clear();
+    expandedGroupIds.clear(); collapsedRigIds.clear();
     timelineEnd = 100; pixelsPerTick = 6; timelineScroll.scrollLeft = 0; zoomAnchor = undefined;
     resumeAnimationAfterLoad ||= animationSession(root).enabled;
     if (animationSession(root).enabled) setAnimationEnabled(root, false);
@@ -1981,7 +1995,7 @@ window.addEventListener('pde:active-project-changed', () => {
     keyframesOnlyInput.checked = true;
     pausePlayback(); revision++; cancelScrub?.();
     copiedKeys = [];
-    expandedGroupIds.clear(); keyCountClip = undefined;
+    expandedGroupIds.clear(); collapsedRigIds.clear(); keyCountClip = undefined;
     selectedKeys.clear(); selectionIds.clear(); selectionPrimary = null;
     timelineEnd = 100; pixelsPerTick = 6; timelineScroll.scrollLeft = 0; zoomAnchor = undefined;
     if (!resumeAnimationAfterLoad) syncAnimationPanel();

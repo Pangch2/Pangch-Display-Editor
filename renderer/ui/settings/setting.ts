@@ -10,6 +10,7 @@ import { autoSaveStorageKey, readAutoSaveSettings, updateAutoSaveSettings } from
 import { autoSaveError } from '../../save/auto/auto-save';
 import { initHeadAccountSettings } from './head-account-settings';
 import { initMineSkinSettings } from './head-mineskin-settings';
+import { initGoogleLogin } from '../common/google-login';
 import { initTransformToolbarSettings } from './transform-toolbar-settings';
 import { setSceneToolbarPosition } from '../toolbar/transform-toolbar';
 import type { SceneVertexCounts } from '../../gpu-draw/vertex-counts';
@@ -65,6 +66,12 @@ overlay.innerHTML = `
             <div class="settings-row"><label for="auto-save-maximum">파일 최대 갯수</label><div class="settings-auto-save-files"><input id="auto-save-maximum" type="text" inputmode="numeric"><p class="settings-auto-save-warning">⚠️ 주의 갯수를 초과한 파일은 제거됩니다 ⚠️</p><p>저장 위치: <span id="auto-save-directory"></span></p></div></div>
             <p id="auto-save-error" role="status" aria-live="polite" hidden></p>
           </fieldset>
+          <fieldset class="settings-google-account">
+            <legend>구글 계정</legend>
+            <span class="settings-account-name"></span>
+            <button class="settings-login" type="button"></button>
+            <p class="settings-account-status" role="status" aria-live="polite"></p>
+          </fieldset>
           <fieldset class="settings-head-accounts">
             <legend>헤드 페인트 계정</legend>
             <section class="settings-minecraft-accounts" aria-labelledby="settings-minecraft-title">
@@ -115,7 +122,7 @@ overlay.innerHTML = `
           <h3>PDE 초기화</h3>
           <fieldset>
             <legend>캐시 초기화</legend>
-            <p>PDE의 네트워크 캐시, UI 배치·설정, 단축키 프리셋, skin-generator의 Minecraft 계정·MineSkin 키·생성 텍스처 캐시를 삭제하고 재시작합니다.</p>
+            <p>PDE의 네트워크 캐시, UI 배치·설정, 단축키 프리셋, 구글 로그인, skin-generator의 Minecraft 계정·MineSkin 키·생성 텍스처 캐시를 삭제하고 재시작합니다.</p>
             <p class="settings-danger-text">설정이나 UI 배치가 손상됐거나 캐시 오류가 의심될 때만 사용하세요. 저장하지 않은 작업은 먼저 저장해야 합니다.</p>
             <button type="button" data-reset-scope="cache">캐시 초기화</button>
           </fieldset>
@@ -183,6 +190,14 @@ autoSaveMaximum.addEventListener('blur', () => commitAutoSaveSettings({ maximum:
 for (const input of [autoSaveTime, autoSaveMaximum]) input.addEventListener('keydown', event => { if (event.key === 'Enter') input.blur(); });
 window.addEventListener('pde:auto-save-error', (event: CustomEvent<string>) => renderAutoSaveError(event.detail));
 
+const googleEmail = overlay.querySelector<HTMLElement>('.settings-google-account .settings-account-name')!;
+const googleStatus = overlay.querySelector<HTMLElement>('.settings-google-account [role="status"]')!;
+const googleLogin = initGoogleLogin(overlay.querySelector<HTMLButtonElement>('.settings-google-account .settings-login')!,
+  message => { googleStatus.textContent = message; },
+  state => {
+    googleEmail.textContent = state.email ?? '로그인하지 않음';
+    googleStatus.textContent = state.error ?? (state.email ? '파일 → 구글 드라이브에서 .pde 파일을 저장하고 불러옵니다.' : '');
+  });
 initHeadAccountSettings(overlay.querySelector<HTMLElement>('.settings-head-accounts')!);
 initMineSkinSettings(overlay.querySelector<HTMLElement>('.settings-mineskin-accounts')!);
 
@@ -580,6 +595,7 @@ export function openSettings(options: {
     : options.initialPage ?? overlay.querySelector<HTMLButtonElement>('.settings-nav .active')!.dataset.settingsPage!);
   overlay.hidden = false;
   if (!openedFromWelcome) void refreshSceneStatus();
+  void googleLogin.refresh();
   syncHeadAtlasLayoutLock();
   openWithAnimation(settingsWindow);
   closeButton.focus();
@@ -589,6 +605,7 @@ export function openSettings(options: {
 function closeSettings(): void {
   if (overlay.hidden || settingsClosing) return;
   cancelShortcutCapture?.();
+  googleLogin.cancel();
   settingsClosing = true;
   void closeWithAnimation(settingsWindow).then(() => {
     overlay.hidden = true;

@@ -1,11 +1,10 @@
-import { app, safeStorage, shell } from 'electron';
-import { createServer } from 'node:http';
-import { randomBytes, createHash } from 'node:crypto';
+import { app, safeStorage } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { constants, zstdCompress, zstdDecompress } from 'node:zlib';
 import type { HeadAccountState } from './head-texture-types.js';
+import { browserLogin } from './browser-login.js';
 import { downloadSkin, skinFaceImage, textureUrl } from './minecraft-skin.js';
 
 const services = 'https://api.minecraftservices.com';
@@ -231,63 +230,24 @@ export class MinecraftAccount {
     await this.initialize();
     signal.throwIfAborted();
     if (!this.clientId) throw new Error('PDE Microsoft 앱 등록 설정이 아직 없습니다. README의 로그인 설정을 확인해 주세요.');
-    const verifier = randomBytes(32).toString('base64url');
-    const state = randomBytes(32).toString('hex');
-    const challenge = createHash('sha256').update(verifier).digest('base64url');
-    const server = createServer();
-    try {
-      await new Promise<void>((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(0, '127.0.0.1', () => { server.removeListener('error', reject); resolve(); });
-      });
+    const login = await browserLogin(`${authority}/authorize`, { client_id: this.clientId, scope, prompt: 'select_account' }, signal);
+    const tokens = await this.tokens({ grant_type: 'authorization_code', ...login }, signal);
+    const authentication = await this.exchange(tokens.access_token, signal);
+    const profile = await responseJson<MinecraftProfile>(await fetch(`${services}/minecraft/profile`, {
+      headers: { Authorization: `Bearer ${authentication.accessToken}` }, signal: AbortSignal.any([signal, AbortSignal.timeout(30000)])
+    }));
+    const uuid = accountUuid(profile.id);
+    let face: string | undefined;
+    const skin = profile.skins.find(skin => skin.state === 'ACTIVE');
+    if (skin) { try { face = skinFaceImage(await downloadSkin(skin.url, signal)); } catch { /* The account remains usable with the default face icon. */ } }
+    if (typeof profile.name !== 'string' || typeof tokens.refresh_token !== 'string' || !tokens.refresh_token) throw new Error('Minecraft 계정 응답이 올바르지 않습니다.');
+    await this.updateSessions(sessions => {
       signal.throwIfAborted();
-      const address = server.address();
-      if (!address || typeof address === 'string') throw new Error('로그인 콜백을 열지 못했습니다.');
-      const redirectUri = `http://localhost:${address.port}/callback`;
-      const parameters = new URLSearchParams({ client_id: this.clientId, response_type: 'code', redirect_uri: redirectUri,
-        scope, state, code_challenge: challenge, code_challenge_method: 'S256', prompt: 'select_account' });
-      const code = await new Promise<string>((resolve, reject) => {
-        let finished = false;
-        const onAbort = () => finish(signal.reason);
-        const finish = (error?: Error, value?: string) => {
-          if (finished) return;
-          finished = true;
-          signal.removeEventListener('abort', onAbort);
-          error ? reject(error) : resolve(value!);
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-        server.on('request', (request, response) => {
-          const url = new URL(request.url || '/', redirectUri);
-          if (request.method !== 'GET' || url.pathname !== '/callback' || url.searchParams.get('state') !== state) {
-            response.writeHead(400).end('Invalid login callback.'); return;
-          }
-          response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-          response.end('PDE로 돌아가세요. 이 창은 닫아도 됩니다.');
-          const value = url.searchParams.get('code');
-          finish(value ? undefined : new Error('로그인이 취소되었거나 거부되었습니다.'), value || undefined);
-        });
-        void shell.openExternal(`${authority}/authorize?${parameters}`).catch(error => finish(error));
-      });
-      const tokens = await this.tokens({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: redirectUri }, signal);
-      const authentication = await this.exchange(tokens.access_token, signal);
-      const profile = await responseJson<MinecraftProfile>(await fetch(`${services}/minecraft/profile`, {
-        headers: { Authorization: `Bearer ${authentication.accessToken}` }, signal: AbortSignal.any([signal, AbortSignal.timeout(30000)])
-      }));
-      const uuid = accountUuid(profile.id);
-      let face: string | undefined;
-      const skin = profile.skins.find(skin => skin.state === 'ACTIVE');
-      if (skin) { try { face = skinFaceImage(await downloadSkin(skin.url, signal)); } catch { /* The account remains usable with the default face icon. */ } }
-      if (typeof profile.name !== 'string' || typeof tokens.refresh_token !== 'string' || !tokens.refresh_token) throw new Error('Minecraft 계정 응답이 올바르지 않습니다.');
-      await this.updateSessions(sessions => {
-        signal.throwIfAborted();
-        sessions.set(uuid, { refreshToken: tokens.refresh_token, uuid, username: profile.name, face, authentication,
-          enabled: sessions.get(uuid)?.enabled ?? true });
-      });
-      this.lastLoginUuid = uuid;
-      return this.state();
-    } finally {
-      server.closeAllConnections(); server.close();
-    }
+      sessions.set(uuid, { refreshToken: tokens.refresh_token, uuid, username: profile.name, face, authentication,
+        enabled: sessions.get(uuid)?.enabled ?? true });
+    });
+    this.lastLoginUuid = uuid;
+    return this.state();
   }
 
   private refresh(uuid: string): Promise<void> {

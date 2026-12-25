@@ -46,8 +46,9 @@ function lastLayerStart(timing: AnimationLayerTiming, index = timing.starts.leng
     return timing.interval === undefined || end === undefined ? start : start + Math.floor((end - start) / timing.interval) * timing.interval;
 }
 /** A /particle command run at `tick` from the model root: `particle` is the command's particle argument, pos is relative to the root (~x ~y ~z),
- * or with `attach` (a group, object, bone or null id) in that part's frame at the tick it plays. duration: it plays again every game tick for this many clip ticks. */
-export type AnimationParticle = { tick: number; particle: string; pos: [number, number, number]; delta: [number, number, number]; speed: number; count: number; attach?: string; duration?: number };
+ * or with `attach` (a group, object, bone or null id) in that part's frame at the tick it plays. duration: it plays again every game tick for this many clip ticks.
+ * localDelta: delta runs along the attached part's axes instead of the root's. */
+export type AnimationParticle = { tick: number; particle: string; pos: [number, number, number]; delta: [number, number, number]; speed: number; count: number; attach?: string; duration?: number; localDelta?: boolean };
 /** The categories of /playsound (net.minecraft.sounds.SoundSource). */
 export const soundSources = ['master', 'music', 'record', 'weather', 'block', 'hostile', 'neutral', 'player', 'ambient', 'voice', 'ui'] as const;
 export type SoundSourceName = typeof soundSources[number];
@@ -126,10 +127,13 @@ export function animationParticleTicks(particle: AnimationParticle, rate: number
     }
     return ticks;
 }
-/** A loop restarts every period game ticks, as the data pack's clip counter does after its last tick and loop delay. */
+/**
+ * A loop restarts every period game ticks, in the data pack as in the preview: one clip tick after its last tick and loop delay.
+ * shortcut: a clip faster than 20 ticks per second may loop up to a tick late, as its last tick keeps a game tick of its own.
+ */
 export function animationLoopPeriod(data: AnimationData, clip: AnimationClip): number | undefined {
-    const rate = clip.tickRate ?? ticksPerSecond;
-    return clip.loopMode === 'loop' ? animationGameTick(animationTimelineEnd(data, clip), rate) + animationGameTick(clip.loopDelay ?? 0, rate) + 1 : undefined;
+    const rate = clip.tickRate ?? ticksPerSecond, end = animationTimelineEnd(data, clip);
+    return clip.loopMode === 'loop' ? Math.max(animationGameTick(end, rate) + 1, animationGameTick(end + 1 + (clip.loopDelay ?? 0), rate)) : undefined;
 }
 /**
  * The clip ticks after which `clip` plays its keys again while `primary` plays, as the preview repeats it (and the bake samples it);
@@ -686,17 +690,20 @@ export function checkAnimationParticle(particle: AnimationParticle): void {
     if (!vector(particle.pos) || !vector(particle.delta)) throw new Error('파티클 위치와 범위는 유한한 숫자여야 합니다.');
     if (particle.attach !== undefined && (typeof particle.attach !== 'string' || !particle.attach || particle.attach.length > 256)) throw new Error('파티클을 붙일 파츠가 잘못되었습니다.');
     if (particle.duration !== undefined && (!Number.isSafeInteger(particle.duration) || particle.duration < 0 || particle.duration > 100_000)) throw new Error('파티클 지속 시간은 0 ~ 100,000틱 사이의 정수여야 합니다.');
+    if (particle.localDelta !== undefined && typeof particle.localDelta !== 'boolean') throw new Error('파티클 로컬 범위 설정이 잘못되었습니다.');
     if (typeof particle.speed !== 'number' || !Number.isFinite(particle.speed) || particle.speed < 0) throw new Error('파티클 속도는 0 이상이어야 합니다.');
     if (!Number.isSafeInteger(particle.count) || particle.count < 0 || particle.count > 2147483647) throw new Error('파티클 개수는 0 이상의 정수여야 합니다.');
 }
 
+/** rotation: the attached part's, unless the key plays from the root. */
+export type AnimationEventPlacement = { pos: [number, number, number]; rotation?: Quaternion };
 /** Where a particle or sound key plays from the root: pos turned and moved with its attached part's pose (its scale left out), or pos itself when the part is not in `pose`. */
-export function animationEventPosition(event: AnimationParticle | AnimationSound, pose?: ReadonlyMap<string, { matrix: number[] }>): [number, number, number] {
+export function animationEventPlacement(event: AnimationParticle | AnimationSound, pose?: ReadonlyMap<string, { matrix: number[] }>): AnimationEventPlacement {
     const node = event.attach ? pose?.get(event.attach) : undefined;
-    if (!node) return event.pos;
+    if (!node) return { pos: event.pos };
     const position = new Vector3(), rotation = new Quaternion();
     new Matrix4().fromArray(node.matrix).decompose(position, rotation, new Vector3());
-    return new Vector3(...event.pos).applyQuaternion(rotation).add(position).toArray();
+    return { pos: new Vector3(...event.pos).applyQuaternion(rotation).add(position).toArray(), rotation };
 }
 
 function validateAnimationClip(value: any, objects: Set<string>, groups: Set<string>, rig: Set<string>): void {

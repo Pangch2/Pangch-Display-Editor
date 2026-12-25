@@ -2,7 +2,7 @@ import { Group, Matrix3, Matrix4, Quaternion, Vector3, type Box3 } from 'three/w
 import { deferredPlayerHeadTexture, getPlayerHeadRenderMatrix, getPlayerHeadTexture, previewPlayerHeadTextures } from '../load-project/display/player-head-atlas';
 import { getGroupWorldMatrix, shouldUseGroupPivot, normalizePivotToVector3, type GroupData } from '../controls/grouping/group';
 import { activeAnimation, animationClips, channelKeys, keyUsesChannels, minecraftTransformParts, animationLayers, animationLayerPlayback, animationTimelineEnd, animationChannels, animationPlayback, channelValue, isDisplayReplacement, keyCurve, keyHasChannel, keyTransform, putKey, sampleTrack, setKeyCurve,
-    sampleChannelValues, offsetAnimationChannel, sampleTexture, clipKeyTicks, interpolationTick, sampleProperties, samplePivot, sampleIk, transformMatrix, clipLoopTicks, playableClip, type AnimationData, type AnimationClip, type AnimationChannel, type AnimationParticle, type AnimationSound, animationEventPosition,
+    sampleChannelValues, offsetAnimationChannel, sampleTexture, clipKeyTicks, interpolationTick, sampleProperties, samplePivot, sampleIk, transformMatrix, clipLoopTicks, playableClip, type AnimationData, type AnimationClip, type AnimationChannel, type AnimationEventPlacement, type AnimationParticle, type AnimationSound, animationEventPlacement,
     type AnimationTrack, type AnimationProperties, type AnimationVector, type AnimationCurve, type AnimationTransform, type AnimationLayerTiming, type AnimationLayerCarry, type AnimationIk, layerRanges, setLayerRanges } from './animation-data';
 import { applyAnimationIk, ikBones } from './animation-ik';
 import { optimizeTrackKeys } from './animation-key-optimize';
@@ -440,8 +440,8 @@ export function animationPoseAt(root: Group, tick: number, rig?: RigData): Anima
 }
 
 /** Where a particle or sound key of the active clip plays from the root at a tick; an attached key follows its part's pose there. */
-export function animationEventPositionAt(root: Group, event: AnimationParticle | AnimationSound, tick = event.tick): [number, number, number] {
-    return animationEventPosition(event, event.attach ? animationPoseAt(root, tick) : undefined);
+export function animationEventPlacementAt(root: Group, event: AnimationParticle | AnimationSound, tick = event.tick): AnimationEventPlacement {
+    return animationEventPlacement(event, event.attach ? animationPoseAt(root, tick) : undefined);
 }
 
 // Switched-off keys stay in the clip; only what plays leaves them out, so timing (end, loop) is still read from the whole clip.
@@ -770,8 +770,11 @@ export function recordAnimationTransform(root: Group, before?: AnimationSnapshot
         const parentChanged = parentBefore && parentAfter && !parentBefore.matrix.every((component, index) => component === parentAfter.matrix[index]);
         worldValue.fromArray(node.matrix);
         if (parentChanged && close(expected, worldValue) && !textureChanged && !propertiesChanged && !pivotChanged && !forced.has(id)) continue;
-        // The shown pose is this clip's sample plus a playing layer's offset; keep only the edit in this clip's key.
+        // The shown pose is this clip's sample plus a playing layer's offset; keep only the edit in this clip's key. A bone without a layer is
+        // offset by IK instead, which turns it from outside its own key, so there the edit goes on the key's inner side.
+        // shortcut: a bone under both a layer and a turned IK null keys a little off the gizmo; split the two offsets if that matters.
         const value = close(expected, worldValue) ? previousLocal : close(shown, previousLocal) ? relative(worldValue, after.get(node.parent))
+            : node.type === 'bone' && !playingLayerStart(root, id, old, before.base.get(id)) ? layerOffset(previousLocal, shown, [[relative(worldValue, after.get(node.parent)), 1]])
             : layerOffset(relative(worldValue, after.get(node.parent)), shown, [[previousLocal, 1]]);
         let track = data.tracks.find(entry => entry.id === id);
         if (!track) data.tracks.push(track = { type: node.type, id, keys: [] });

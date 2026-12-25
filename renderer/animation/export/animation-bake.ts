@@ -1,7 +1,7 @@
 import { Box3, MathUtils, Matrix4, Quaternion, Vector3, type Group } from 'three/webgpu';
-import { activeAnimation, animationClips, animationTimelineEnd, minecraftTransformParts, sampleTrack, ticksPerSecond, transformMatrix, type AnimationClip, type AnimationParticle, type AnimationSound, type AnimationTransform } from '../animation-data';
+import { activeAnimation, animationClips, animationLoopPeriod, animationTimelineEnd, minecraftTransformParts, sampleTrack, ticksPerSecond, transformMatrix, type AnimationClip, type AnimationEventPlacement, type AnimationParticle, type AnimationSound, type AnimationTransform } from '../animation-data';
 import type { DisplayTransformParts } from '../display-transformation';
-import { animationCameraPose, animationEventPositionAt, animationProjectData, animationSession, previewAnimation, selectAnimationClip, setAnimationEnabled, setAnimationPoseFilter } from '../animation-state';
+import { animationCameraPose, animationEventPlacementAt, animationProjectData, animationSession, previewAnimation, selectAnimationClip, setAnimationEnabled, setAnimationPoseFilter } from '../animation-state';
 import { animationCameraObject, gameViewAngles } from '../animation-camera';
 import { flushProjectEdits } from '../../save/pending-edits';
 import { generateSummonCommands, summonPassengerEntities, type Compound } from '../../export/summon-command';
@@ -16,15 +16,18 @@ import { animationSoundCommands } from '../animation-sounds';
  * it: `item replace` argument, k + f: the entity type to become and its whole NBT.
  */
 export type BakedEntry = { m?: Compound; s?: Compound; d?: Compound; it?: string; k?: string; f?: Compound };
-/** frames[game tick]: passenger index → entry. loopDelay is in game ticks. */
+/**
+ * frames[game tick]: passenger index → entry. loopDelay: game ticks a loop waits after the last frame.
+ * glides: the last frame is tick 0 of a loop's next run, moving on from the end; the clip goes on at tick 1, and frame 0 only starts the first run.
+ */
 /** commands: game tick → /particle and /playsound commands run at the root. */
 /** camera: the animation camera's [x, y, z, yaw, pitch] from the root at each game tick (degrees, Minecraft yaw), when the project has one. */
-export type BakedClip = { name: string; loopMode: 'once' | 'hold' | 'loop'; loopDelay: number; frames: Map<number, BakedEntry>[]; commands?: Map<number, string[]>;
+export type BakedClip = { name: string; loopMode: 'once' | 'hold' | 'loop'; loopDelay: number; glides?: boolean; frames: Map<number, BakedEntry>[]; commands?: Map<number, string[]>;
     camera?: number[][] };
 
-function clipCommands(clip: AnimationClip, position: (event: AnimationParticle | AnimationSound, tick: number) => [number, number, number]): Map<number, string[]> {
-    const commands = animationParticleCommands(clip, position);
-    for (const [tick, lines] of animationSoundCommands(clip, sound => position(sound, sound.tick))) commands.set(tick, [...commands.get(tick) ?? [], ...lines]);
+function clipCommands(clip: AnimationClip, placement: (event: AnimationParticle | AnimationSound, tick: number) => AnimationEventPlacement): Map<number, string[]> {
+    const commands = animationParticleCommands(clip, placement);
+    for (const [tick, lines] of animationSoundCommands(clip, sound => placement(sound, sound.tick).pos)) commands.set(tick, [...commands.get(tick) ?? [], ...lines]);
     return commands;
 }
 /** parts: the passenger indices that have entries, ascending. passengers: how many the root carries. heads: animated item displays that keep their item, by passenger index. */
@@ -42,8 +45,8 @@ const tolerance = 0.002;
  * quantize: poses are sent every this many game ticks and the game's interpolation carries the move between them. 1 is every tick.
  * preroll: a part about to move after a hold gets its held pose again one tick earlier, so the move starts from a settled pose.
  * It only applies with merge; without it every moving tick is sent anyway.
- * poseError: with merge, all parts update at the same ticks, chosen as far apart as keeps every display's corners within this many
- * blocks of its sampled pose; a part staying that close is not written. 0 or unset keeps each part's own merged steps.
+ * poseError: with merge, parts update at shared ticks, chosen as far apart as keeps every display's corners within this many blocks
+ * of its sampled pose; a part whose running move stays that close, or that rests within half of it, is not written. 0 or unset keeps each part's own merged steps.
  * independent: with merge and no poseError, a part restarts only where its own motion changes, not wherever any part does.
  * Far fewer writes, but parts on longer moves can run ahead of restarted ones while the server lags.
  */
@@ -358,13 +361,41 @@ function cornersWithin(a: ArrayLike<number>, b: ArrayLike<number>, { min, max }:
     return true;
 }
 
+/** A display's box at one sample: its center, its three half edges and the radius of a sphere around it. */
+function placedBox(matrix: number[], box: Box3): { center: Vector3; edges: Vector3[]; radius: number } {
+    const placed = new Matrix4().fromArray(matrix);
+    const edges = box.getSize(new Vector3()).toArray().map((size, axis) => new Vector3().setFromMatrixColumn(placed, axis).multiplyScalar(size / 2));
+    return { center: box.getCenter(new Vector3()).applyMatrix4(placed), edges, radius: edges.reduce((sum, edge) => sum + edge.length(), 0) };
+}
+
+/** True when two placed boxes are within `margin` blocks: no axis across two of their edges separates them. */
+function boxesTouch(a: ReturnType<typeof placedBox>, b: ReturnType<typeof placedBox>, margin: number): boolean {
+    // Most pairs are far apart.
+    if (a.center.distanceTo(b.center) > a.radius + b.radius + margin) return false;
+    const edges = [...a.edges, ...b.edges], apart = a.center.clone().sub(b.center), axis = new Vector3();
+    for (let first = 0; first < 5; first++) for (let second = first + 1; second < 6; second++) {
+        axis.crossVectors(edges[first], edges[second]);
+        let reach = margin * axis.length();
+        for (const edge of edges) reach += Math.abs(edge.dot(axis));
+        if (Math.abs(apart.dot(axis)) > reach) return false;
+    }
+    return true;
+}
+
 /**
- * Steps for parts that all restart at the same ticks, since the client's start of a move drifts against server ticks.
- * From each shared tick it takes the furthest sample every part can reach in one straight move, or rest through, within `limit` blocks.
- * `shown` is the sample a part displays: a part resting within the limit keeps showing an older one.
+ * Steps on shared ticks that write each part as rarely as `limit` blocks of error at its corners allow.
+ * From each shared tick it takes the furthest sample every part can reach in one straight move within the limit, or rest through within
+ * half of it: a part that rests up to the whole limit has to jump that far to catch up, so slow motion visibly stops and starts.
+ * A part whose running move still fits up to the next shared tick goes on with it and is not written. But the client starts a move
+ * up to a tick late, alike for all writes of one tick, so parts that touch while both move more than `drift` blocks per tick
+ * need moves begun in the same tick: any other pair drifts apart by at most `drift` when a tick's writes come a tick late.
+ * `shown` is the sample a part displays: a part resting keeps showing an older one.
+ * `glides`: the last sample is tick 0 of a loop's next run, which every part must show exactly, as the first run does.
  */
-export async function sharedSteps(prepared: PreparedPart[], limit: number, pause: () => Promise<void>): Promise<BakeStep[][]> {
+export async function sharedSteps(prepared: PreparedPart[], limit: number, pause: () => Promise<void>, glides = false): Promise<BakeStep[][]> {
     const { ticks } = prepared[0], last = ticks.length - 1, sampleAt = new Map(ticks.map((tick, index) => [tick, index]));
+    // A smaller limit would only guard late ticks more tightly, at up to twice the writes.
+    const drift = Math.max(limit, 0.01);
     // Written changes keep their samples, and a move resumes on the sample after a snap.
     const fixed = new Set([last]);
     for (const { base, snap } of prepared) {
@@ -376,7 +407,7 @@ export async function sharedSteps(prepared: PreparedPart[], limit: number, pause
         for (let index = from + 1; index <= to; index++) {
             if (samples[index].pose === samples[shown].pose) continue;
             const wanted = matrices[index];
-            if (!held || !wanted || !cornersWithin(held, wanted, box, limit)) return false;
+            if (glides && index === last || !held || !wanted || !cornersWithin(held, wanted, box, limit / 2)) return false;
         }
         return true;
     };
@@ -405,18 +436,43 @@ export async function sharedSteps(prepared: PreparedPart[], limit: number, pause
             to = reach;
             if (!(position & 63)) await pause();
         }
-        prepared.forEach((part, position) => {
-            if (part.snap[from]) {
-                steps[position].push({ index: from, to: from, snap: true });
-                shown[position] = from;
-            } else {
-                // A snap sets its pose at once (a swap fits it to the new model), so the old pose must not move toward it.
-                const end = part.snap[to] ? to - 1 : to;
-                if (part.forced[from] || !rests(part, shown[position], from, end)) {
-                    steps[position].push({ index: from, to: end });
-                    shown[position] = end;
-                }
+        // A snap sets its pose at once (a swap fits it to the new model), so the old pose must not move toward it.
+        const ends = prepared.map(part => part.snap[to] ? to - 1 : to);
+        const restart = (position: number) => prepared[position].forced[from] || !rests(prepared[position], shown[position], from, ends[position]) ? from : -1;
+        // The sample where the move each part makes up to `to` began, -1 without one.
+        const starts = prepared.map((part, position) => {
+            const [previous, step] = steps[position].slice(-2);
+            if (part.snap[from]) return -1;
+            return step?.to === from && !step.snap && !part.forced[from] && moves(part, previous.to, step.index, ends[position]) ? step.index : restart(position);
+        });
+        await pause();
+        const linked: [number, number][] = [];
+        for (let sample = from; sample < to; sample++) {
+            const fast = prepared.flatMap(({ samples, matrices }, position) => {
+                const now = matrices[sample], next = matrices[sample + 1], box = cornerRange(samples[sample]);
+                return starts[position] < 0 || sample >= ends[position] || !now || !next
+                    || cornersWithin(now, next, box, drift * (ticks[sample + 1] - ticks[sample])) ? [] : [{ position, box: placedBox(now, box) }];
+            });
+            for (let a = 0; a < fast.length; a++) for (let b = a + 1; b < fast.length; b++) {
+                if (boxesTouch(fast[a].box, fast[b].box, limit)) linked.push([fast[a].position, fast[b].position]);
             }
+            await pause();
+        }
+        for (let settled = false; !settled;) {
+            settled = true;
+            for (const [a, b] of linked) {
+                if (starts[a] === starts[b] || starts[a] < 0 || starts[b] < 0) continue;
+                const behind = starts[a] === from ? b : a;
+                starts[behind] = restart(behind);
+                settled = false;
+            }
+        }
+        prepared.forEach((part, position) => {
+            const list = steps[position];
+            if (part.snap[from]) list.push({ index: from, to: from, snap: true });
+            else if (starts[position] === from) list.push({ index: from, to: ends[position] });
+            else if (starts[position] >= 0) list[list.length - 1].to = ends[position];
+            shown[position] = list[list.length - 1].to;
         });
         from = to;
         await pause();
@@ -446,6 +502,41 @@ export function quantizeSamples(parts: BakedSample[][], ticks: number[], step: n
     }
     const kept = ticks.flatMap((_, index) => keep[index] ? [index] : []);
     return { parts: parts.map(list => kept.map(index => list[index])), ticks: kept.map(index => ticks[index]) };
+}
+
+/**
+ * A looping clip's samples with tick 0 of its next run added at `period`, so moves run on across the loop. The last pose holds
+ * through the loop delay and moves on over one clip tick, as any other step.
+ * Undefined when the loop jumps over twice as far as any step in the clip: a reset, which cuts back instead of sweeping.
+ */
+export function loopSamples(parts: BakedSample[][], ticks: number[], period: number): { parts: BakedSample[][]; ticks: number[] } | undefined {
+    const last = ticks.length - 1;
+    if (last < 1) return undefined;
+    const change = (a: BakedSample, b: BakedSample) => {
+        if (a.pose === b.pose || !a.matrix || !b.matrix) return 0;
+        const from = transformMatrix(a.matrix).elements, to = transformMatrix(b.matrix).elements;
+        return from.reduce((most, value, element) => Math.max(most, Math.abs(value - to[element])), 0);
+    };
+    const jump = parts.reduce((most, list) => Math.max(most, change(list[last], list[0])), 0);
+    if (jump > tolerance && !parts.some(list => list.some((sample, index) => index > 0 && change(list[index - 1], sample) * 2 >= jump))) return undefined;
+    const hold = period - (ticks[last] - ticks[last - 1]), waits = hold > ticks[last];
+    return { parts: parts.map(list => [...list, ...waits ? [list[last]] : [], list[0]]), ticks: [...ticks, ...waits ? [hold] : [], period] };
+}
+
+/**
+ * Completes a gliding loop's last frame, tick 0 of the next run: a part written at the first tick after it starts moving there already.
+ * In the first run tick 0 has to set the pose instead, so that run's first move starts a sample later.
+ */
+function glideOn({ samples, ticks, snap }: PreparedPart, entries: Map<number, BakedEntry>): void {
+    const last = ticks.length - 1, send = (sample: BakedSample, duration: number) => {
+        const entry = entries.get(ticks[last]) ?? {};
+        Object.assign(entry.m ??= {}, { transformation: sample.transformation, interpolation_duration: duration });
+        entries.set(ticks[last], entry);
+    };
+    if (snap[last]) return;
+    // The same matrix in other parts (preparePart): the next moves expect the first sample's.
+    if (samples[last].pose !== samples[0].pose) send(samples[0], 0);
+    else if (!snap[1] && samples[1].pose !== samples[0].pose && entries.get(ticks[1])?.m?.transformation) send(samples[1], ticks[1]);
 }
 
 /** One camera view per game tick from views sampled at `ticks`: ticks between samples move linearly, and the yaw turns the short way. */
@@ -522,7 +613,7 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
             }
             sampled.push({ ticks, parts, views });
             // Attached keys play where their part is at each tick they play, read while this clip is selected.
-            commandLists.push(clipCommands(clip, (event, at) => animationEventPositionAt(root, event, at)));
+            commandLists.push(clipCommands(clip, (event, at) => animationEventPlacementAt(root, event, at)));
         }
     } finally {
         selectAnimationClip(root, active);
@@ -532,7 +623,7 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
         await flushProjectEdits();
     }
     const clips = animationClips(data).map((clip, index): BakedClip => ({ name: clip.name ?? '기본', loopMode: clip.loopMode ?? 'hold',
-        loopDelay: Math.round((clip.loopDelay ?? 0) * ticksPerSecond / (clip.tickRate ?? ticksPerSecond)), commands: commandLists[index],
+        loopDelay: clip.loopMode === 'loop' ? animationLoopPeriod(data, clip)! - 1 - sampled[index].ticks[sampled[index].ticks.length - 1] : 0, commands: commandLists[index],
         ...sampled[index].views ? { camera: cameraTicks(sampled[index].ticks, sampled[index].views!) } : {},
         frames: Array.from({ length: sampled[index].ticks[sampled[index].ticks.length - 1] + 1 }, () => new Map()) }));
     const animated: { part: number; dirtyKeys: string[]; swaps: boolean }[] = [];
@@ -559,16 +650,26 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
     // Parts restarting in different ticks drift apart, so every part restarts wherever any part does, until no part adds a tick
     // (unless quality.independent).
     for (const [index, clip] of sampled.entries()) {
-        const { parts, ticks } = quantizeSamples(clip.parts, clip.ticks, quality.quantize);
+        const { frames, loopMode, loopDelay } = clips[index];
+        const loop = loopMode === 'loop' ? loopSamples(animated.map(({ part }) => clip.parts[part]), clip.ticks, frames.length + loopDelay) : undefined;
+        if (loop) {
+            clips[index].glides = true;
+            for (let wait = 0; wait <= loopDelay; wait++) frames.push(new Map());
+        }
+        const { parts, ticks } = quantizeSamples(loop?.parts ?? animated.map(({ part }) => clip.parts[part]), loop?.ticks ?? clip.ticks, quality.quantize);
         const sampleIndex = new Map(ticks.map((tick, position) => [tick, position])), breaks = new Set<number>(), added: number[] = [];
         const prepared: PreparedPart[] = [];
-        for (const { part, dirtyKeys, swaps } of animated) {
-            prepared.push(preparePart(parts[part], ticks, dirtyKeys, swaps));
+        for (const [position, { dirtyKeys, swaps }] of animated.entries()) {
+            prepared.push(preparePart(parts[position], ticks, dirtyKeys, swaps));
             await pause();
         }
+        const store = (list: Map<number, BakedEntry>[]) => animated.forEach(({ part }, position) => {
+            if (loop) glideOn(prepared[position], list[position]);
+            for (const [gameTick, entry] of list[position]) frames[gameTick].set(part, entry);
+        });
         if (quality.merge && (quality.poseError ?? 0) > 0) {
-            const shared = await sharedSteps(prepared, quality.poseError!, pause);
-            animated.forEach(({ part }, position) => { for (const [gameTick, entry] of bakePrepared(prepared[position], undefined, quality, shared[position]).entries) clips[index].frames[gameTick].set(part, entry); });
+            const shared = await sharedSteps(prepared, quality.poseError!, pause, !!loop);
+            store(prepared.map((part, position) => bakePrepared(part, undefined, quality, shared[position]).entries));
             continue;
         }
         // seen: how many of `added` the part was baked with. A part is baked again only when a newer break is not one of its step starts.
@@ -590,8 +691,7 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
             }
         } while (breaks.size !== size);
         // Preroll entries hold a pose, so other parts need not restart there.
-        const final = quality.merge && quality.preroll ? prepared.map(part => bakePrepared(part, breaks, quality).entries) : baked.map(({ entries }) => entries);
-        animated.forEach(({ part }, position) => { for (const [gameTick, entry] of final[position]) clips[index].frames[gameTick].set(part, entry); });
+        store(quality.merge && quality.preroll ? prepared.map(part => bakePrepared(part, breaks, quality).entries) : baked.map(({ entries }) => entries));
     }
     return { clips, parts: animated.map(({ part }) => part), passengers: count, heads, summon: summon! };
 }

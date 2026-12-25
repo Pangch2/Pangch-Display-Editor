@@ -14,6 +14,7 @@ import { AutoSaveFileStore } from './renderer/save/auto/auto-save-file-store.js'
 import { saveMcfunctionFile } from './renderer/save/mcfunction-file-store.js';
 import { saveDatapackFile } from './renderer/save/datapack-file-store.js';
 import { registerProjectClipboard } from './renderer/save/project-clipboard.js';
+import { registerGoogleDrive, type DriveLink } from './renderer/save/google-drive.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -504,6 +505,7 @@ function createWindow() {
   const resetSkinGenerator = initHeadTextureService(win);
 
   const projectFiles = new ProjectFileStore();
+  const googleDrive = registerGoogleDrive(win, path.join(HARDCODED_DIR, 'google-oauth.json'));
   const autoSaveFiles = new AutoSaveFileStore(autoSaveDirectory);
   ipcMain.handle('get-auto-save-directory', event => {
     if (event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) throw new Error('Invalid auto-save sender');
@@ -552,15 +554,21 @@ function createWindow() {
     if (event.sender !== win.webContents) return;
     try { projectFiles.setActiveProject(id); } catch (error) { console.error(error); }
   });
-  ipcMain.on('remember-project-save-path', (event, id: string, filePath: string, name: string) => {
-    if (event.sender === win.webContents && typeof id === 'string') projectFiles.rememberProject(id, filePath, name);
+  ipcMain.on('remember-project-save-path', (event, id: string, filePath: string, name: string, driveLink?: DriveLink) => {
+    if (event.sender !== win.webContents || typeof id !== 'string') return;
+    projectFiles.rememberProject(id, filePath, name);
+    googleDrive.link(id, driveLink);
   });
   ipcMain.on('forget-project-save-path', (event, id: string) => {
-    if (event.sender === win.webContents && typeof id === 'string') projectFiles.forgetProject(id);
+    if (event.sender !== win.webContents || typeof id !== 'string') return;
+    projectFiles.forgetProject(id);
+    googleDrive.link(id);
   });
-  ipcMain.handle('save-project', (event, id: string, name: string, data: Uint8Array, saveAs = false) => {
+  ipcMain.handle('save-project', async (event, id: string, name: string, data: Uint8Array, saveAs = false) => {
     if (event.sender !== win.webContents) return { success: false, error: 'Invalid project save sender' };
-    return projectFiles.save(id, name, data, async (defaultName, directory) => {
+    const driveName = saveAs ? undefined : googleDrive.linkedName(id);
+    if (driveName) return googleDrive.save(id, data, driveName);
+    const result = await projectFiles.save(id, name, data, async (defaultName, directory) => {
       const result = await dialog.showSaveDialog(win, {
         title: saveAs ? 'PDE 프로젝트 다른 이름으로 저장' : 'PDE 프로젝트 저장',
         defaultPath: directory ? path.join(directory, `${defaultName}.pde`) : `${defaultName}.pde`,
@@ -568,6 +576,8 @@ function createWindow() {
       });
       return result.canceled ? undefined : result.filePath;
     }, saveAs);
+    if (result.success) googleDrive.link(id);
+    return result;
   });
 
   ipcMain.handle('save-mcfunction', (event, name: string, commands: string[]) => {

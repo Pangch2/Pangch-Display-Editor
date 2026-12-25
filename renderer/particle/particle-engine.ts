@@ -172,7 +172,8 @@ export function loadParticleResources(): Promise<ParticleResources> {
     })().catch(error => { resources = undefined; throw error; });
 }
 
-const maxParticles = 16384, reservoirStart = 12288;
+const reservoirStart = 12288;
+export const maxParticles = 16384;
 /** A ParticleEngine in an empty world: providers spawn into it, it ticks them in game ticks and draws them into a QuadSink. */
 export class ParticleWorld implements ParticleLevel {
     random = new ParticleRandom(0);

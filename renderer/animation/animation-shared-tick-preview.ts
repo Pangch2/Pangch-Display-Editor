@@ -1,7 +1,7 @@
 import { Matrix4, type Group } from 'three/webgpu';
-import { animationTimelineEnd, keyTransform, ticksPerSecond } from './animation-data';
+import { animationLoopPeriod, animationTimelineEnd, keyTransform, ticksPerSecond } from './animation-data';
 import { animationData, animationPoseAt, animationProjectData, previewAnimation, renderModelTransform, setAnimationPoseFilter, type AnimationPose } from './animation-state';
-import { chord, clipSampleTicks, preparePart, sharedSteps, type BakedSample, type BakeStep, type PreparedPart } from './export/animation-bake';
+import { chord, clipSampleTicks, loopSamples, preparePart, sharedSteps, type BakedSample, type BakeStep, type PreparedPart } from './export/animation-bake';
 import { getInstanceLocalBox, objectRef } from '../scene-store/object-access';
 import { yieldPreview } from './yield-preview';
 
@@ -67,7 +67,7 @@ async function simulate(root: Group, key: string, limit: number): Promise<void> 
                 let list = samples.get(id);
                 if (!list) samples.set(id, list = []);
                 const previous = list[list.length - 1], pose = node.matrix.join();
-                // A model swap snaps and any other NBT write restarts every part, as in the export.
+                // A model swap snaps and any other NBT write restarts the part, as in the export.
                 const item = `${node.properties?.name}|${node.properties?.displayType}|${node.texture}`, nbt = node.properties?.nbt ?? '';
                 if (previous?.pose === pose && previous.keys.get('item') === item && previous.keys.get('nbt') === nbt) { list.push(previous); continue; }
                 const ref = objectRef(root, id);
@@ -79,8 +79,11 @@ async function simulate(root: Group, key: string, limit: number): Promise<void> 
             await pause();
         }
         const ids = [...samples.keys()].filter(id => samples.get(id)!.some((sample, _, list) => sample !== list[0]));
-        const parts = ids.map(id => preparePart(samples.get(id)!, ticks, [], false));
-        const steps = await sharedSteps(parts, limit, pause);
+        const lists = ids.map(id => samples.get(id)!), period = animationLoopPeriod(data, clip), loop = period && loopSamples(lists, ticks, period);
+        const parts = (loop ? loop.parts : lists).map(list => preparePart(list, loop ? loop.ticks : ticks, [], false));
+        const steps = await sharedSteps(parts, limit, pause, !!loop);
+        // Shown as every run after the first: a part moving from the first tick on already moves at tick 0 (glideOn).
+        if (loop) for (const list of steps) if (list[1]?.index === 1 && !list[1].snap) list.splice(1, 0, { index: 0, to: 1 });
         simulation = { key, rate, parts: new Map(ids.map((id, index) => [id, { part: parts[index], steps: steps[index] }])) };
     } finally {
         if (building === key) building = undefined;

@@ -15,7 +15,8 @@ window.addEventListener('pde:active-project-changed', (event: CustomEvent<string
     window.ipcApi.setActiveProject?.(activeProjectId);
 });
 
-export async function saveProject(saveAs = false): Promise<boolean> {
+/** driveName saves to that file in the Google Drive PDE folder instead of the project's current place. */
+export async function saveProject(saveAs = false, driveName?: string): Promise<boolean> {
     if (saving || !activeProjectId) return false;
     saving = true;
     const id = activeProjectId;
@@ -26,7 +27,9 @@ export async function saveProject(saveAs = false): Promise<boolean> {
         if (revision !== projectRevision) return false;
         const project = serializeProject(loadedObjectGroup);
         const head = historyHead(id);
-        const result = await window.ipcApi.saveProject(id, project.name, encodePdeProject(project), saveAs);
+        const data = encodePdeProject(project);
+        const result = driveName === undefined ? await window.ipcApi.saveProject(id, project.name, data, saveAs)
+            : await window.ipcApi.googleDrive.save(id, data, driveName);
         if (!result.success && !result.canceled) throw new Error(result.error ?? '파일을 저장할 수 없습니다.');
         if (result.success) markProjectSaved(id, head);
         return result.success && revision === projectRevision;

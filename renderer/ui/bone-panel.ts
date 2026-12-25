@@ -4,7 +4,7 @@ import type { GroupData } from '../controls/grouping/group';
 import { currentSelection } from '../controls/selection/select';
 import { animationData, animationPoseAt, animationSession, captureAnimationSnapshot, previewAnimation, recordAnimationTransform, restoreAnimationSnapshot,
     type AnimationSnapshot } from '../animation/animation-state';
-import { putIkKey, sampleIk } from '../animation/animation-data';
+import { keyHasChannel, putIkKey, sampleIk } from '../animation/animation-data';
 import { recordStateChange, refreshHistory } from '../controls/undo-redo/scene-history';
 import { matchesPointerShortcut, matchesShortcut } from '../controls/input/shortcuts';
 import { evaluateMathExpression } from '../math-expression';
@@ -458,15 +458,22 @@ function ikOn(point: RigNull): boolean {
 function keyIk(point: RigNull, on: boolean): void {
     const before = captureAnimationSnapshot(root), session = animationSession(root), base = session.local.get(point.id);
     if (!before || !session.enabled || !base) return;
-    // Without a move key here the null would run from its previous key, so a later move would change the ticks before this switch.
-    if (!animationData(root)?.tracks.find(entry => entry.id === point.id)?.keys.some(key => key.tick === session.tick)) {
-        recordAnimationTransform(root, before, [point.id], ['translation']);
-    }
+    // Without a move and turn key here the null would run from its previous key, so a later edit would change the ticks before this switch.
+    const key = animationData(root)?.tracks.find(entry => entry.id === point.id)?.keys.find(key => key.tick === session.tick);
+    const missing = (['translation', 'rotation'] as const).filter(channel => !key || !keyHasChannel(key, channel));
+    if (missing.length) recordAnimationTransform(root, before, [point.id], missing);
     const data = animationData(root)!;
     let track = data.tracks.find(entry => entry.id === point.id);
     if (!track) data.tracks.push(track = { type: 'null', id: point.id, keys: [] });
     putIkKey(track, session.tick, on, base.matrix);
     commitAnimationEdit(before);
+}
+
+/** An IK null as shown but not turned by itself, which leaves its end bone as the bones' keys pose it. */
+function unturnedNull(before: AnimationSnapshot, id: string): Matrix4 {
+    const { matrix, parent } = before.pose.get(id)!, value = new Matrix4().fromArray(before.local.get(id)!.matrix);
+    if (parent) value.premultiply(new Matrix4().fromArray(before.pose.get(parent)!.matrix));
+    return value.setPosition(matrix[12], matrix[13], matrix[14]);
 }
 
 /**
@@ -480,8 +487,8 @@ function syncIk(point: RigNull): void {
     if (!places.size) return;
     // Bones and nulls are keyed from their shown pose, as a gizmo move keys them.
     const posed: Map<string, number[]> = root.userData.rigPose ??= new Map();
-    for (const [id, at] of places) posed.set(id, new Matrix4().fromArray(before.pose.get(id)!.matrix).setPosition(at).toArray());
-    recordAnimationTransform(root, before, places.keys(), ['translation']);
+    for (const [id, at] of places) posed.set(id, (id === point.id ? unturnedNull(before, id) : new Matrix4().fromArray(before.pose.get(id)!.matrix)).setPosition(at).toArray());
+    recordAnimationTransform(root, before, places.keys(), ['translation', 'rotation']);
     commitAnimationEdit(before);
 }
 
@@ -497,6 +504,8 @@ function bakeIk(point: RigNull): void {
     // Recorded as if the chain had moved from where its keys alone put it, the IK's turn lands in the bones' keys (and only theirs).
     const keyed: AnimationSnapshot = { ...before, pose: new Map(before.pose) };
     for (const id of chain) keyed.pose.set(id, free.get(id)!);
+    // The end bone's key takes over the null's own turn, or it would turn twice while the IK stays on.
+    (root.userData.rigPose as Map<string, number[]>).set(point.id, unturnedNull(before, point.id).toArray());
     recordAnimationTransform(root, keyed, [], ['rotation']);
     commitAnimationEdit(before);
 }

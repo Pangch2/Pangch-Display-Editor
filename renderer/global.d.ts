@@ -35,7 +35,7 @@ declare interface MinecraftSkinResult {
 declare interface IpcApi {
   setActiveProject(id: string): void;
   forgetProjectSavePath(id: string): void;
-  rememberProjectSavePath(id: string, file: File, name: string): void;
+  rememberProjectSavePath(id: string, file: File, name: string, driveLink?: import('./save/google-drive').DriveLink): void;
   saveProject(id: string, name: string, data: Uint8Array, saveAs?: boolean): Promise<{ success: boolean; canceled?: boolean; path?: string; error?: string }>;
   setAutoSaveProjects(projects: { id: string; name: string; revision: number }[]): void;
   autoSaveProject(id: string, name: string, data: Uint8Array, maximum: number): Promise<{ success: boolean; canceled?: boolean; path?: string; error?: string }>;
@@ -49,6 +49,14 @@ declare interface IpcApi {
   readProjectClipboard(): Promise<Uint8Array<ArrayBuffer> | undefined>;
   readClipboardText(): Promise<string>;
   getCursorClientPoint(): Promise<{ x: number; y: number }>;
+  googleDrive: {
+    state(projectId: string): Promise<import('./save/google-drive').DriveState>;
+    login(projectId: string): Promise<import('./save/google-drive').DriveState>;
+    cancelLogin(): Promise<{ success: boolean; error?: string }>;
+    logout(): Promise<import('./save/google-drive').DriveState>;
+    open(id: string, name: string): Promise<{ success: boolean; error?: string; data?: Uint8Array<ArrayBuffer>; link?: import('./save/google-drive').DriveLink }>;
+    save(projectId: string, data: Uint8Array, name: string): Promise<{ success: boolean; canceled?: boolean; error?: string }>;
+  };
   headTextures: import('./player-head-service/head-texture-types').HeadTextureApi;
   getAssetContent(path: string): Promise<AssetContentResult>;
   getMinecraftSoundAsset(name: string): Promise<AssetContentResult>;

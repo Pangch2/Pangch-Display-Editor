@@ -16,6 +16,14 @@
 | `npm run dev`  | 개발 환경 실행    |
 | `npm run dist` | 프로젝트 빌드     |
 
+### 구글 드라이브 설정
+
+구글 드라이브 로그인에는 OAuth 클라이언트 파일이 필요합니다. 없으면 로그인할 때 안내가 나오고 나머지 기능은 그대로 동작합니다.
+
+1. [Google Cloud Console](https://console.cloud.google.com/)에서 프로젝트를 만들고 **Google Drive API**를 사용 설정합니다.
+2. OAuth 동의 화면을 **외부**로 만들고 범위에 `.../auth/drive.file`을 추가한 뒤 **프로덕션으로 게시**합니다. 테스트 상태에서는 등록한 테스트 사용자만 로그인할 수 있고 7일마다 다시 로그인해야 합니다.
+3. 사용자 인증 정보에서 **데스크톱 앱** OAuth 클라이언트를 만들고 JSON을 내려받아 `hardcoded/google-oauth.json`으로 저장합니다. 이 파일은 git에는 올라가지 않고 빌드에는 포함됩니다.
+
 ---
 
 ## 현재 구현된 기능
