@@ -109,10 +109,11 @@ export function rigIkSyncPositions(pose: AnimationPose, point: RigNull): Map<str
     return places;
 }
 
-/** How far a null is turned from its rest pose by itself (its own keys), without what its parent's turn adds. */
-function nullTurn(pose: AnimationPose, rest: Map<string, Matrix4>, id: string): Quaternion {
+/** How far a null is turned by itself (its own rotation or keys), without what its parent's turn adds. */
+function nullTurn(pose: AnimationPose, rest: Map<string, Matrix4>, point: RigNull): Quaternion {
     const turnOf = (value: Matrix4) => { const turn = new Quaternion(); value.decompose(new Vector3(), turn, new Vector3()); return turn; };
-    const { matrix, parent } = pose.get(id)!, still = turnOf(rest.get(id)!), above = parent && pose.get(parent), base = parent && rest.get(parent);
+    // Unturned it faces as its parent bone does.
+    const { matrix, parent } = pose.get(point.id)!, still = turnOf(point.parent && rest.get(point.parent) || new Matrix4()), above = parent && pose.get(parent), base = parent && rest.get(parent);
     if (above && base) still.premultiply(turnOf(base).invert()).premultiply(turnOf(new Matrix4().fromArray(above.matrix)));
     return turnOf(new Matrix4().fromArray(matrix)).multiply(still.invert());
 }
@@ -129,7 +130,7 @@ function solveNullIk(pose: AnimationPose, children: Map<string, string[]>, point
     for (let index = 0; index < chain.length; index++) {
         const above = turns[index - 1] ?? new Matrix4(), joint = before[index].clone().applyMatrix4(above);
         // The end bone rides the chain and takes the null's own turn on top, so a null that is not turned leaves it as keyed.
-        if (index === chain.length - 1) turn.copy(nullTurn(pose, rest, point.id));
+        if (index === chain.length - 1) turn.copy(nullTurn(pose, rest, point));
         else turn.setFromUnitVectors(before[index + 1].clone().applyMatrix4(above).sub(joint).normalize(), solved[index + 1].clone().sub(solved[index]).normalize());
         if (weight < 1) turn.slerp(still, 1 - weight);
         step.makeTranslation(joint.x, joint.y, joint.z).multiply(rotation.makeRotationFromQuaternion(turn)).multiply(back.makeTranslation(-joint.x, -joint.y, -joint.z));

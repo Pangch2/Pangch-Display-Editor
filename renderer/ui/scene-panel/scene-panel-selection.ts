@@ -6,6 +6,11 @@ import { matchesPointerShortcut } from '../../controls/input/shortcuts';
 function getRowFromElement(el: HTMLElement): ScenePanelRow | null {
     const visibleIndex = Number(el.dataset.visibleIndex);
     if (!Number.isInteger(visibleIndex)) return null;
+    // A pinned row inside a collapsed group has no tree row.
+    if (visibleIndex < 0) {
+        const { groupId, uuid } = el.dataset;
+        return { type: groupId ? 'group' : 'object', id: (groupId ?? uuid)!, depth: 0, parentGroupId: null, visibleIndex };
+    }
     return scenePanelState.visibleRows[visibleIndex] ?? null;
 }
 

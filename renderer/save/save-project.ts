@@ -8,6 +8,8 @@ import { historyHead } from '../controls/undo-redo/undo-redo';
 let activeProjectId: string | undefined;
 let projectRevision = 0;
 let saving = false;
+// Ctrl+S saves when a key is released, because pressing C while it is held saves to Google Drive instead.
+let saveKey: 'pending' | 'used' | undefined;
 
 window.addEventListener('pde:active-project-changed', (event: CustomEvent<string>) => {
     activeProjectId = event.detail;
@@ -41,8 +43,22 @@ export async function saveProject(saveAs = false, driveName?: string): Promise<b
 
 window.addEventListener('keydown', event => {
     if (document.querySelector('dialog[open], .settings-overlay:not([hidden])')) return;
-    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's') return;
+    const key = event.key.toLowerCase();
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || (key !== 's' && !(key === 'c' && saveKey))) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (!event.repeat && !event.isComposing) void saveProject(event.shiftKey);
+    if (event.repeat || event.isComposing) return;
+    if (key === 's' && event.shiftKey) void saveProject(true);
+    else if (key === 's') saveKey = 'pending';
+    else if (saveKey === 'pending') {
+        saveKey = 'used';
+        window.dispatchEvent(new Event('pde:save-to-drive'));
+    }
 }, true);
+const releaseSaveKey = (): void => {
+    const pending = saveKey === 'pending';
+    saveKey = undefined;
+    if (pending) void saveProject();
+};
+window.addEventListener('keyup', releaseSaveKey, true);
+window.addEventListener('blur', releaseSaveKey);

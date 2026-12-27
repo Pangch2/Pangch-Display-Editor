@@ -2132,10 +2132,10 @@ function renderCustomBrushes(): void {
   }));
 }
 
-async function addCustomBrush(): Promise<void> {
+async function addCustomBrush(source: Pick<BrushAsset, 'width' | 'height' | 'pixels'> = { width: 8, height: 8, pixels: Array(64).fill(null) }): Promise<void> {
   let index = 1;
   while (customBrushes.some(brush => brush.name === `커스텀${index}`)) index++;
-  const brush: BrushAsset = { name: `커스텀${index}`, width: 8, height: 8, pixels: Array(64).fill(null) };
+  const brush: BrushAsset = { name: `커스텀${index}`, ...source };
   const result = await window.ipcApi.savePainterAsset('brush', brush.name, brush);
   if (!result.success) return window.alert(result.error ?? '브러시 저장에 실패했습니다.');
   customBrushes.push(brush);
@@ -2579,6 +2579,7 @@ function syncStampInputs(): void {
   if (!root) return;
   root.querySelector<HTMLInputElement>('#head-painter-stamp-width')!.value = String(stampWidth);
   root.querySelector<HTMLInputElement>('#head-painter-stamp-height')!.value = String(stampHeight);
+  root.querySelector<HTMLButtonElement>('#head-painter-stamp-save')!.disabled = !stampPixels.some(Boolean);
   const preview = root.querySelector<HTMLElement>('.head-painter-stamp-preview');
   if (!preview) return;
   preview.style.gridTemplateColumns = `repeat(${stampWidth}, minmax(0, 1fr))`;
@@ -2827,7 +2828,7 @@ function createPanel(): void {
     <div class="head-painter-section" data-head-painter-section="grid">
     <fieldset>
       <legend>레이어와 그리드</legend>
-      <label>2번 레이어 <select id="head-painter-layer"><option value="auto">기본</option><option value="layer">켜기</option><option value="base">끄기</option></select></label>
+      <div class="head-painter-checks"><label><input id="head-painter-layer-auto" type="checkbox" checked> 2번 레이어 기본</label><label><input id="head-painter-layer" type="checkbox" checked disabled> 2번 레이어</label></div>
       <div class="head-painter-inline"><label>가로 <input id="head-painter-grid-horizontal" type="number" min="0" max="8" value="8"></label><label>세로 <input id="head-painter-grid-vertical" type="number" min="0" max="8" value="8"></label></div>
       <label>그리드 색상 <span class="head-painter-brush-color"><button id="head-painter-grid-color-picker" class="head-painter-color-preview" type="button" aria-label="그리드 색상 선택"></button><input id="head-painter-grid-color" value="#70C7FF" aria-label="그리드 색상 코드"></span></label>
       <div class="head-painter-checks"><label><input id="head-painter-grid" type="checkbox" ${gridEnabled ? 'checked' : ''}> 그리드</label><label><input id="head-painter-smart-grid" type="checkbox" ${smartGrid ? 'checked' : ''}> 스마트 그리드</label><label class="head-painter-overwrite"><input id="head-painter-overwrite" type="checkbox" ${overwrite ? 'checked' : ''}> 픽셀 덮어쓰기</label><label><input id="head-painter-adjacent" type="checkbox" ${paintAdjacentHeads ? 'checked' : ''}> 인접 헤드 페인트</label></div>
@@ -2857,6 +2858,7 @@ function createPanel(): void {
       <div class="head-painter-stamp-actions"><button type="button" data-stamp="left" class="lucide-icon" aria-label="왼쪽 회전" title="왼쪽 회전">\uE148</button><button type="button" data-stamp="right" class="lucide-icon" aria-label="오른쪽 회전" title="오른쪽 회전">\uE149</button><button type="button" data-stamp="vertical" class="lucide-icon" aria-label="상하 반전" title="상하 반전">\uE35E</button><button type="button" data-stamp="horizontal" class="lucide-icon" aria-label="좌우 반전" title="좌우 반전">\uE35D</button><button type="button" id="head-painter-stamp-align" class="lucide-icon${stampAlign ? ' active' : ''}" aria-pressed="${stampAlign}" aria-label="정렬 배치" title="정렬 배치 (배치·복사를 스탬프 크기 격자에 맞춤)">\uE4FF</button></div>
       <div class="head-painter-stamp-preview"></div>
       <small>Shift+클릭으로 복사, 클릭으로 배치</small>
+      <button type="button" id="head-painter-stamp-save">+ 커스텀 브러시로 저장</button>
     </fieldset>
     </div>
     <div class="head-painter-section" data-head-painter-section="palette">
@@ -2907,8 +2909,11 @@ function createPanel(): void {
     const menu = root!.querySelector<HTMLElement>('.head-painter-preset-menu')!;
     menu.hidden = !menu.hidden;
   };
-  root.querySelector<HTMLSelectElement>('#head-painter-layer')!.onchange = event => {
-    layerMode = (event.target as HTMLSelectElement).value as LayerMode;
+  const layerAuto = root.querySelector<HTMLInputElement>('#head-painter-layer-auto')!;
+  const layerOn = root.querySelector<HTMLInputElement>('#head-painter-layer')!;
+  layerAuto.onchange = layerOn.onchange = () => {
+    layerOn.disabled = layerAuto.checked;
+    layerMode = layerAuto.checked ? 'auto' : layerOn.checked ? 'layer' : 'base';
     setPlayerHeadLayerVisible(layerMode !== 'base');
     invalidateHeadPainterGridOverlay();
   };
@@ -2966,6 +2971,7 @@ function createPanel(): void {
   root.querySelector<HTMLInputElement>('#head-painter-stamp-width')!.oninput = event => resizeStamp(Number((event.target as HTMLInputElement).value), stampHeight);
   root.querySelector<HTMLInputElement>('#head-painter-stamp-height')!.oninput = event => resizeStamp(stampWidth, Number((event.target as HTMLInputElement).value));
   root.querySelectorAll<HTMLButtonElement>('[data-stamp]').forEach(button => button.onclick = () => transformStamp(button.dataset.stamp as 'left' | 'right' | 'vertical' | 'horizontal'));
+  root.querySelector<HTMLButtonElement>('#head-painter-stamp-save')!.onclick = () => void addCustomBrush({ width: stampWidth, height: stampHeight, pixels: stampPixels });
   root.querySelector<HTMLButtonElement>('#head-painter-stamp-align')!.onclick = event => {
     const button = event.currentTarget as HTMLButtonElement;
     stampAlign = !stampAlign;

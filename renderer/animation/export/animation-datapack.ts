@@ -1,5 +1,5 @@
 import { strToU8, zipSync } from 'fflate';
-import { SnbtLiteral, snbtNumber, stringifySnbt, type SnbtValue } from '../../export/snbt';
+import { parseSnbt, SnbtLiteral, snbtNumber, stringifySnbt, type SnbtValue } from '../../export/snbt';
 import type { Compound } from '../../export/summon-command';
 import type { BakedAnimation, BakedEntry } from './animation-bake';
 
@@ -40,6 +40,50 @@ export function clipFunctionNames(clips: string[]): string[] {
 }
 
 /**
+ * How the displays ride sub-parents (seats) that ride the root. order: as summoned (summon root expansion); motion: parts moving in the
+ * same ticks share a seat, and a run looks only into the seats it needs. Reaching runs of few parts by UUID on top of motion was measured
+ * and dropped: 0-2% less tick time on two real models, for ~0.5-1 ms per model to look the UUIDs up.
+ */
+export type SeatLayout = 'order' | 'motion';
+
+// The most displays on one vehicle, as rootExpansionSize in summon-command.ts.
+const seatSize = 50;
+/**
+ * The first rank of each seat, cutting `count` ranks where the runs ([first rank, last rank, passes]) visit the fewest entities:
+ * a pass checks every seat and every member of the seats its run touches.
+ */
+export function cutSeats(count: number, runs: [number, number, number][]): number[] {
+    // begun[j]: passes of the runs starting below rank j, ended[i]: of those ending below i; the difference touches ranks i..j-1.
+    const begun = new Float64Array(count + 1), ended = new Float64Array(count + 1);
+    for (const [low, high, passes] of runs) { begun[low + 1] += passes; ended[high + 1] += passes; }
+    for (let rank = 1; rank <= count; rank++) { begun[rank] += begun[rank - 1]; ended[rank] += ended[rank - 1]; }
+    // Microseconds per checked seat and visited member (simulator, two models of 122 and 133 parts); only their ratio matters.
+    const seat = begun[count] * 0.2, member = 0.35;
+    const least = [0], from = [0];
+    for (let stop = 1; stop <= count; stop++) {
+        least[stop] = Infinity;
+        for (let start = Math.max(0, stop - seatSize); start < stop; start++) {
+            const cost = least[start] + seat + (stop - start) * (begun[stop] - ended[start]) * member;
+            if (cost < least[stop]) { least[stop] = cost; from[stop] = start; }
+        }
+    }
+    const starts: number[] = [];
+    for (let stop = count; stop > 0; stop = from[stop]) starts.unshift(from[stop]);
+    return starts;
+}
+/** Ascending ranks as [first, last] of each consecutive run. */
+function consecutive(ranks: number[]): [number, number][] {
+    const spans: [number, number][] = [];
+    for (const at of ranks) { const last = spans[spans.length - 1]; if (last?.[1] === at - 1) last[1] = at; else spans.push([at, at]); }
+    return spans;
+}
+function hash(texts: Iterable<string>): number {
+    let value = 0;
+    for (const text of texts) for (let index = 0; index < text.length; index++) value = Math.imul(value ^ text.charCodeAt(index), 16777619);
+    return value;
+}
+
+/**
  * The data pack's files by path. Functions under zz/ are internal; the rest run as the summoned root entity.
  * Playing roots hold slots in pages of 8 UUIDs in storage, spread over lanes; each tick a page is one macro call reaching its roots
  * with `execute as <uuid>`, so no tick scans entities or rebuilds a list. MacroFunction keeps 8 instantiations per function, so up to
@@ -49,9 +93,10 @@ export function clipFunctionNames(clips: string[]): string[] {
  * the entries. An animated passenger's index (i) is its rank; parts with entries in the same ticks have neighboring ranks.
  * Parts that never change type keep their summon order, so a run of consecutive ranks is a storage list that zz/take_t or zz/take_m
  * hands out in passenger order; any other entry is one line finding its passenger by rank, running the command or c<clip>/e/<tick>_<part>.
- * expandRoot: the summon puts the displays on sub-parents riding the root (summon root expansion), so passengers are two levels down.
+ * With seats the summon must be the expanded one, so passengers are two levels down.
  */
-export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns: string, expandRoot = false): Map<string, string> {
+export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns: string, seats?: SeatLayout): Map<string, string> {
+    const expandRoot = seats !== undefined, regrouped = seats === 'motion';
     const rt = `${ns}:rt`, anim = `${ns}:anim`;
     // Sub-parents come in summon order and carry their displays in summon order, so ranks and runs stay as without expansion.
     const riders = expandRoot ? 'on passengers on passengers' : 'on passengers';
@@ -94,6 +139,42 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     // shortcut: both costs come from one 26.3 benchmark of that model; measure again to tune the 15.
     const looted = (count: number) => count > 0 && (baked.passengers === undefined || count * 15 >= baked.passengers);
     let looting = false, tagging = false;
+
+    const starts = regrouped ? cutSeats(rank.size, frames.flatMap(frame => {
+        const spans = consecutive([...frame.keys()].map(part => rank.get(part)!).sort((a, b) => a - b));
+        return spans.map(([low, high]): [number, number, number] => {
+            let count = 0;
+            for (let at = low; at <= high; at++) if (heads.get(at)?.modifier) count++;
+            return [low, high, looted(count) ? 3 : 1];
+        });
+    })) : [];
+    // Another export may seat the parts otherwise, so a root carries the tag of its layout, and one without it is not numbered.
+    const seated = `${ns}.seat`;
+    let layout = '', still = 0;
+    if (regrouped) {
+        const at = summon.indexOf('{'), rootNbt = parseSnbt(summon.slice(at)) as Compound;
+        const displays = (rootNbt.Passengers as Compound[]).flatMap(seat => seat.Passengers as Compound[]);
+        const order = [...rank.keys()], rest = displays.flatMap((_, part) => rank.has(part) ? [] : [part]);
+        still = rest.length;
+        const groups = [...starts.map((start, seat) => order.slice(start, starts[seat + 1])),
+            ...Array.from({ length: Math.ceil(still / seatSize) }, (_, seat) => rest.slice(seat * seatSize, seat * seatSize + seatSize))];
+        layout = `${seated}${hash([JSON.stringify(groups)]) >>> 0}`;
+        rootNbt.Passengers = groups.map(group => ({ id: 'item_display', Passengers: group.map(part => displays[part]) }));
+        rootNbt.Tags = [...rootNbt.Tags as SnbtValue[] ?? [], seated, layout];
+        summon = summon.slice(0, at) + stringifySnbt(rootNbt);
+        if (summon.length > lineLimit) throw new Error('소환 명령이 mcfunction 한 줄 제한(2,000,000자)을 넘습니다.');
+    }
+    const seatOf = (at: number) => starts.filter(start => start <= at).length - 1;
+    // Selects the parts of ranks low..high as the root. A seat's index score picks it, and whole seats need no look at their parts.
+    const reach = (low: number, high?: number) => {
+        const parts = ` if score @s ${ns}.i matches ${high === undefined ? low : `${low}..${high}`}`;
+        if (!regrouped) return `execute ${riders}${parts}`;
+        const first = seatOf(low), last = seatOf(high ?? low), whole = low === starts[first] && (high ?? low) + 1 === (starts[last + 1] ?? rank.size);
+        const all = !still && !first && last === starts.length - 1;
+        return `execute on passengers${all ? '' : ` if score @s ${ns}.i matches ${first === last ? first : `${first}..${last}`}`} on passengers${whole ? '' : parts}`;
+    };
+    // The order a run's passengers come in.
+    const seatOrder = (part: number) => regrouped ? rank.get(part)! : part;
 
     // The commands applying one entry to its passenger, and its merged keys. The type swap comes last: it kills the old entity.
     // durations: the interpolation_duration each part was last sent in this clip. The entity saves it, so it is not sent again.
@@ -142,18 +223,17 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
         let first: string[] = [];
         const durations = new Map<number, SnbtValue>();
         ticks.forEach(tick => {
-            // queued: [rank, merged, its line, part] of entries that only merge on parts in summon order, by rank; single: the other entries' lines.
+            // queued: [rank, merged, its command, part] of entries that only merge on parts in summon order, by rank; single: the other entries' lines.
             const queued: [number, Compound, string, number][] = [], single: string[] = [];
             for (const [part, entry] of [...clip.frames[tick] ?? []].sort(([a], [b]) => rank.get(a)! - rank.get(b)!)) {
                 const name = `c${index}/e/${tick}_${part}`, { merged, lines } = actions(entry, part, name, durations), at = rank.get(part)!;
                 if (!lines.length) continue;
-                const line = `execute ${riders} if score @s ${ns}.i matches ${at} run ${lines.length > 1 ? `function ${ns}:${name}` : lines[0]}`;
                 if (!swapping.has(part) && !entry.it && !entry.s && !entry.d) {
-                    queued.push([at, merged, line, part]);
+                    queued.push([at, merged, lines[0], part]);
                     continue;
                 }
                 if (lines.length > 1) fn(name, lines);
-                single.push(line);
+                single.push(`${reach(at)} run ${lines.length > 1 ? `function ${ns}:${name}` : lines[0]}`);
             }
             const show: string[] = [];
             for (let start = 0; start < queued.length;) {
@@ -162,7 +242,7 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
                 const run = queued.slice(start, stop);
                 start = stop;
                 if (!listed(run.length)) {
-                    show.push(...run.map(([, , line]) => line));
+                    show.push(...run.map(([at, , command]) => `${reach(at)} run ${command}`));
                     continue;
                 }
                 // zz/take_t sets lone transformations; set skips merge's copy and compare of the whole entity NBT.
@@ -172,7 +252,7 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
                 for (let from = 0; from < values.length;) {
                     let to = from + 1, length = head.length + values[from].text.length + 1;
                     while (to < values.length && length + values[to].text.length + 1 <= lineLimit) length += values[to++].text.length + 1;
-                    const select = `execute ${riders} if score @s ${ns}.i matches ${run[from][0]}..${run[to - 1][0]}`;
+                    const select = reach(run[from][0], run[to - 1][0]);
                     // Only items with components count; a plain item saves too little to pay for the two lines, so it only rides along.
                     const refill = looted(run.slice(from, to).filter(([at]) => heads.get(at)?.modifier).length);
                     // ns.h only picks loot entries out of a mixed list; untagged parts also skip the Tags field in every write's save and load
@@ -181,7 +261,7 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
                     const swap = !refill ? '' : mixed ? `${select} if entity @s[tag=${ns}.h] run` : `${select} run`;
                     looting ||= refill; tagging ||= mixed;
                     // loot with count 1 and no drops empties the slot, skipping item replace's slot-range lookup.
-                    show.push(head + values.slice(from, to).sort((a, b) => b.part - a.part).map(value => value.text).join(',') + ']', ...swap ? [`${swap} loot replace entity @s contents 1 loot {}`] : [],
+                    show.push(head + values.slice(from, to).sort((a, b) => seatOrder(b.part) - seatOrder(a.part)).map(value => value.text).join(',') + ']', ...swap ? [`${swap} loot replace entity @s contents 1 loot {}`] : [],
                         `${select} run function ${ns}:zz/take_${lone ? 't' : 'm'}`, ...swap ? [`${swap} loot replace entity @s contents loot ${ns}:head`] : []);
                     from = to;
                 }
@@ -205,24 +285,22 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     if (looting) files.set(`data/${ns}/loot_table/head.json`, JSON.stringify({ pools: [{ rolls: 1, entries: [search(headRanks)] }] }));
     for (const text of files.values()) if (text.split('\n').some(line => line.length > lineLimit)) throw new Error('한 디스플레이의 프레임 데이터가 mcfunction 한 줄 제한(2,000,000자)을 넘습니다.');
     // Roots numbered by another export of this pack stop (zz/step) and are numbered again when played (zz/p<clip>).
-    let stamp = 0;
-    for (const text of files.values()) for (let index = 0; index < text.length; index++) stamp = Math.imul(stamp ^ text.charCodeAt(index), 16777619);
+    const stamp = hash([...files.values(), layout]);
     // Slot k is slot k % 8 of page k / 8; pages go to the lanes in turn, so 16 lanes keep 1,024 roots parsed.
     const lanes = 16, slots = 8, empty = '00000000-0000-0000-0000-000000000000';
     const laneIds = Array.from({ length: lanes }, (_, lane) => lane), slotIds = Array.from({ length: slots }, (_, slot) => slot);
     // A cutscene camera steps as clip n + the index of the clip it films (k<clip>), next to the clips.
     const n = baked.clips.length, cameras = baked.clips.flatMap((clip, index) => clip.camera ? [index] : []);
-    fn('load', [...['t', 'c', 'i', 'v', 'm', 's', ...cameras.length ? ['k', 'g'] : []].map(id => `scoreboard objectives add ${ns}.${id} dummy`), `scoreboard players set #256 ${ns}.m 256`,
+    fn('load', [...['t', 'c', 'i', 'v', 'm', 's', ...cameras.length ? ['k', 'g'] : []].map(id => `scoreboard objectives add ${ns}.${id} dummy`),
         `scoreboard players set #8 ${ns}.m ${slots}`, `scoreboard players set #lanes ${ns}.m ${lanes}`,
         // #n: slots handed out, #live: roots holding one, #c: the next page to sweep. They describe the pages in storage, so a reload keeps them.
         ...['#n', '#live', '#c'].map(name => `scoreboard players add ${name} ${ns}.m 0`),
         // zz/check frees a slot whose UUID has no entity and no score; the empty UUID's score keeps empty slots out.
         `scoreboard players set ${empty} ${ns}.s 0`,
-        `data modify storage ${rt} hex set value [${Array.from({ length: 256 }, (_, value) => `"${value.toString(16).padStart(2, '0')}"`).join(',')}]`,
         // The animated passengers' places (p) and ranks (r), first place last, for zz/init.
-        `data modify storage ${anim} a set value [${['{p:-1}', ...[...baked.parts].sort((a, b) => b - a).map(part => `{p:${part},r:${rank.get(part)}}`)].join(',')}]`,
+        ...regrouped ? [] : [`data modify storage ${anim} a set value [${['{p:-1}', ...[...baked.parts].sort((a, b) => b - a).map(part => `{p:${part},r:${rank.get(part)}}`)].join(',')}]`],
         // shortcut: clears only as many frame lists of the oldest storage format as this export has clips, and the playing and waiting lists of older formats; drop once old packs are gone.
-        ...baked.clips.map((_, index) => `data remove storage ${anim} c${index}`), ...['run', 'wait', 'f', ...laneIds.map(lane => `p${lane}`)].map(list => `data remove storage ${rt} ${list}`),
+        ...baked.clips.map((_, index) => `data remove storage ${anim} c${index}`), ...['run', 'wait', 'f', 'hex', 'u', ...laneIds.map(lane => `p${lane}`)].map(list => `data remove storage ${rt} ${list}`),
         `scoreboard players set #v ${ns}.v ${stamp}`,
         // A disabled pack loses its scheduled sweep.
         `execute if score #live ${ns}.m matches 1.. run schedule function ${ns}:zz/sweep 20t`]);
@@ -285,33 +363,30 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
         fn('zz/read', [`$data modify storage ${rt} u.u set from storage ${rt} g$(l)[$(g)].a$(s)`]);
     }
 
-    // The root's UUID as a selector string: each int splits into four bytes, each byte looks up two hex digits.
-    const uuid = [`data modify storage ${rt} u.s set from entity @s UUID`];
-    for (let word = 0; word < 4; word++) {
-        uuid.push(`execute store result score #v ${ns}.m run data get storage ${rt} u.s[${word}]`);
-        for (let byte = 3; byte >= 0; byte--) uuid.push(`scoreboard players operation #b ${ns}.m = #v ${ns}.m`,
-            `scoreboard players operation #b ${ns}.m %= #256 ${ns}.m`,
-            `execute store result storage ${rt} u.b${word * 4 + byte} int 1 run scoreboard players get #b ${ns}.m`,
-            // Dividing a multiple of 256 is exact, so a negative word cannot round the next byte (seen in game: 9ae2 became 9be2).
-            `scoreboard players operation #v ${ns}.m -= #b ${ns}.m`, `scoreboard players operation #v ${ns}.m /= #256 ${ns}.m`);
-    }
-    const bytes = Array.from({ length: 16 }, (_, index) => index);
-    fn('zz/uuid', [...uuid, `function ${ns}:zz/hex with storage ${rt} u`, `function ${ns}:zz/join with storage ${rt} u`]);
-    fn('zz/hex', bytes.map(index => `$data modify storage ${rt} u.h${index} set from storage ${rt} hex[$(b${index})]`));
-    fn('zz/join', [`$data modify storage ${rt} u.u set value "${bytes.map(index => `$(h${index})${[3, 5, 7, 9].includes(index) ? '-' : ''}`).join('')}"`]);
-    // Parts are found by summon order, so they are numbered before anything is replaced: #p counts the passengers,
-    // #h is the next animated passenger's place.
+    // The root's UUID as a selector string: an item name resolving "@s" to the root carries it as its insertion. A throwaway item_display
+    // holds the item, since reading the root's own NBT saves all its passengers (simulator, 133 parts: 0.73 -> 0.05 ms per call).
+    // `at @s`: the command may run far from the root, where the chunks are not loaded and the display could not be found.
+    const holder = '7b1d2c3e-0-0-0-1';
+    fn('zz/uuid', [`execute at @s run summon item_display ~ ~ ~ {UUID:[I;2065509438,0,0,1],view_range:0f,item:{id:"minecraft:stone"}}`,
+        `item modify entity ${holder} contents {type:"minecraft:set_name",entity:"this",name:{selector:"@s"}}`,
+        `data modify storage ${rt} u.u set from entity ${holder} item.components."minecraft:custom_name".insertion`, `kill ${holder}`]);
+    // Parts are found by the order they were summoned in, so they are numbered before anything is replaced: #p counts the passengers,
+    // #h is the next animated passenger's place. Regrouped displays ride by rank, the still ones on the last seats, so counting is enough.
     // Loot entries carry ns.h, given by rank once numbered, only when some list mixes them with other entries.
-    const spans: [number, number][] = [];
-    if (tagging) for (const at of headRanks) { const last = spans[spans.length - 1]; if (last?.[1] === at - 1) last[1] = at; else spans.push([at, at]); }
-    fn('zz/init', [`execute ${riders} run scoreboard players reset @s ${ns}.i`, ...looting ? [`execute ${riders} run tag @s remove ${ns}.h`] : [],
-        `scoreboard players set #p ${ns}.i 0`,
-        `data modify storage ${rt} n set from storage ${anim} a`, `execute store result score #h ${ns}.i run data get storage ${rt} n[-1].p`,
-        `execute ${riders} run function ${ns}:zz/number`, ...spans.map(([low, high]) => `execute ${riders} if score @s ${ns}.i matches ${low}..${high} run tag @s add ${ns}.h`),
+    const count = `store result score @s ${ns}.i run scoreboard players add #p ${ns}.i 1`;
+    fn('zz/init', [...regrouped ? [] : [`execute ${riders} run scoreboard players reset @s ${ns}.i`], ...looting ? [`execute ${riders} run tag @s remove ${ns}.h`] : [],
+        ...regrouped ? [`scoreboard players set #p ${ns}.i -1`, `execute on passengers ${count}`, `scoreboard players set #p ${ns}.i -1`,
+            `execute on passengers${still ? ` if score @s ${ns}.i matches ..${starts.length - 1}` : ''} on passengers ${count}`]
+            : [`scoreboard players set #p ${ns}.i 0`,
+                `data modify storage ${rt} n set from storage ${anim} a`, `execute store result score #h ${ns}.i run data get storage ${rt} n[-1].p`,
+                `execute ${riders} run function ${ns}:zz/number`],
+        ...(tagging ? consecutive(headRanks) : []).map(([low, high]) => `${reach(low, high)} run tag @s add ${ns}.h`),
         `scoreboard players operation @s ${ns}.v = #v ${ns}.v`]);
-    fn('zz/number', [`execute if score #p ${ns}.i = #h ${ns}.i run function ${ns}:zz/own`, `scoreboard players add #p ${ns}.i 1`]);
-    fn('zz/own', [`execute store result score @s ${ns}.i run data get storage ${rt} n[-1].r`, `data remove storage ${rt} n[-1]`,
-        `execute store result score #h ${ns}.i run data get storage ${rt} n[-1].p`]);
+    if (!regrouped) {
+        fn('zz/number', [`execute if score #p ${ns}.i = #h ${ns}.i run function ${ns}:zz/own`, `scoreboard players add #p ${ns}.i 1`]);
+        fn('zz/own', [`execute store result score @s ${ns}.i run data get storage ${rt} n[-1].r`, `data remove storage ${rt} n[-1]`,
+            `execute store result score #h ${ns}.i run data get storage ${rt} n[-1].p`]);
+    }
 
     fn('summon', [summon]);
     // Parts stand where the root stands, so `@n[type=...]` often picks a part; ns:part (rides something, carries nothing) sends it to the root.
@@ -329,9 +404,12 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     // A root first played, or numbered by another export of this pack, is numbered here. Its first frame is the next tick.
     names.forEach((name, index) => {
         fn(`play/${name}`, onRoot(`zz/p${index}`));
-        fn(`zz/p${index}`, [`execute unless score @s ${ns}.v = #v ${ns}.v run function ${ns}:zz/init`, `execute unless score @s ${ns}.s matches 0.. run function ${ns}:zz/add`,
+        // The layout tags are only looked at when the numbers are out of date.
+        fn(`zz/p${index}`, [`execute unless score @s ${ns}.v = #v ${ns}.v ${regrouped ? 'unless' : 'if'} entity @s[tag=${regrouped ? layout : seated}] run return run function ${ns}:zz/stale`,
+            `execute unless score @s ${ns}.v = #v ${ns}.v run function ${ns}:zz/init`, `execute unless score @s ${ns}.s matches 0.. run function ${ns}:zz/add`,
             `scoreboard players set @s ${ns}.c ${index}`, `scoreboard players set @s ${ns}.t -1`, `tag @s add ${ns}.on`]);
     });
+    fn('zz/stale', [`tellraw @a ${JSON.stringify({ text: `[${ns}] 이 모델은 다른 좌석 배치로 소환되어 재생할 수 없습니다. ${ns}:remove 로 지우고 ${ns}:summon 으로 다시 소환해 주세요.`, color: 'yellow' })}`, 'return 1']);
     // s: the root's slot until zz/step frees it, so playing again, or right after stop, takes no second one.
     fn('zz/add', [`function ${ns}:zz/uuid`, `function ${ns}:zz/claim`, `data modify storage ${rt} x.u set from storage ${rt} u.u`, `function ${ns}:zz/put with storage ${rt} x`,
         `scoreboard players operation @s ${ns}.s = #k ${ns}.m`, `scoreboard players add #live ${ns}.m 1`,
@@ -392,7 +470,7 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
     fn('stop', onRoot('zz/stop', ` if entity @s[tag=${ns}.on]`));
     fn('zz/stop', [`scoreboard players set @s ${ns}.c -1`, `tag @s remove ${ns}.on`]);
     fn('remove', onRoot('zz/remove'));
-    fn('zz/remove', [`execute if score @s ${ns}.s matches 0.. run function ${ns}:zz/leave`, ...expandRoot ? [`execute ${riders} run kill @s`] : [], 'execute on passengers run kill @s', 'kill @s']);
+    fn('zz/remove', [`execute if score @s ${ns}.s matches 0.. run function ${ns}:zz/leave`, 'execute on passengers on passengers run kill @s', 'execute on passengers run kill @s', 'kill @s']);
     for (const tag of ['load', 'tick']) files.set(`data/minecraft/tags/function/${tag}.json`, JSON.stringify({ values: [`${ns}:${tag}`] }));
     files.set('pack.mcmeta', JSON.stringify({ pack: { description: `${ns} animation (PDE)`, min_format: dataFormat, max_format: dataFormat } }));
     files.set('README.txt', [`function ${ns}:summon — 모델 소환`, '아래 함수는 소환된 부모 엔티티로 실행합니다 (execute as <부모> run function ...).',
@@ -400,7 +478,8 @@ export function animationDatapackFiles(baked: BakedAnimation, summon: string, ns
         ...cameras.map(index => `function ${ns}:cutscene/${names[index]} — "${baked.clips[index].name}" 컷씬: 재생하며 명령 위치에서 가장 가까운 플레이어(@p)가 카메라를 관전하고, 끝나면 원래 위치와 게임 모드로 돌아갑니다 (특정 플레이어: execute as <부모> at <플레이어> run ...)`),
         `function ${ns}:stop — 정지`, `function ${ns}:remove — 정지 후 제거 (재생 중인 부모는 kill 대신 이 함수로 지워 주세요)`,
         '파츠가 많은 모델을 여러 개 재생하면 게임 규칙 max_command_sequence_length 를 올려야 할 수 있습니다.',
-        '타입이 바뀌는 파츠가 있는 모델은 데이터팩을 다시 내보낸 뒤 다시 소환해 주세요.'].join('\n') + '\n');
+        '타입이 바뀌는 파츠가 있는 모델은 데이터팩을 다시 내보낸 뒤 다시 소환해 주세요.',
+        '좌석 옵션을 바꾸거나 움직임별 좌석으로 다시 내보낼 때는, 소환해 둔 모델을 먼저 remove 로 지우고 내보낸 뒤 다시 소환해 주세요.'].join('\n') + '\n');
     return files;
 }
 

@@ -20,7 +20,7 @@ import { dragDeltaMatrix, dragSelectedAttributeName } from '../entity-material';
 import { getBatchMatrixVersion, getDisplayType, getInstanceHasHat, getInstanceLocalBox, getInstanceValue, getInstanceIsCustomPivot, getInstanceMatrix, getInstanceModelMatrix, getInstancePivot, getInstanceWorldMatrix, invalidateBatchBounds,
     objectRef, readInstanceMatrix, setInstanceIsCustomPivot, setInstanceMatrix, setInstancePivot, type ObjectBatch } from '../scene-store/object-access';
 
-type PoseNode = { type: 'group' | 'object' | 'bone' | 'null'; parent: string | null; matrix: number[]; texture?: string; hasHat?: boolean; properties?: AnimationProperties;
+export type PoseNode = { type: 'group' | 'object' | 'bone' | 'null'; parent: string | null; matrix: number[]; texture?: string; hasHat?: boolean; properties?: AnimationProperties;
     pivot?: number[]; isCustomPivot?: boolean; animatePivot?: boolean; matrixAutoUpdate?: boolean; ik?: boolean; ikWeight?: number };
 export type AnimationPose = Map<string, PoseNode>;
 type AnimationSession = { enabled: boolean; tick: number; base: AnimationPose; local: AnimationPose; playbackTick?: number;
@@ -424,8 +424,8 @@ function previewDisplay(root: Group) {
 }
 
 /** The primary clip and the clips played with it, at a timeline tick. */
-function previewLayers(root: Group, tick: number) {
-    const data = animationProjectData(root), primary = animationData(root);
+function previewLayers(root: Group, tick: number, primary = animationData(root)) {
+    const data = animationProjectData(root);
     if (!primary) return undefined;
     const clips = data ? animationLayers(data, primary) : [];
     const layers = clips.map(clip => ({ clip, period: clipLoopTicks(data!, clip, primary), ...animationLayerPlayback(primary, clip, tick) })).filter(frame => frame.tick !== undefined);
@@ -433,10 +433,10 @@ function previewLayers(root: Group, tick: number) {
     return [{ clip: primary, period: data && clipLoopTicks(data, primary), tick: timed ? animationPlayback(primary, tick).tick : tick }, ...layers];
 }
 
-/** The pose the preview would show at a tick, without showing it; `rig` stands in for the project's rig (an IK switched off). */
-export function animationPoseAt(root: Group, tick: number, rig?: RigData): AnimationPose {
+/** The pose the preview would show at a tick, without showing it; `rig` stands in for the project's rig (an IK switched off), `clip` for the active one. */
+export function animationPoseAt(root: Group, tick: number, rig?: RigData, clip?: AnimationClip): AnimationPose {
     const session = animationSession(root), display = previewDisplay(root);
-    return evaluateAnimation(session.local, undefined, tick, session.base, playableLayers(previewLayers(root, tick)) ?? [], rig ? { ...display, rig } : display);
+    return evaluateAnimation(session.local, undefined, tick, session.base, playableLayers(previewLayers(root, tick, clip)) ?? [], rig ? { ...display, rig } : display);
 }
 
 /** Where a particle or sound key of the active clip plays from the root at a tick; an attached key follows its part's pose there. */

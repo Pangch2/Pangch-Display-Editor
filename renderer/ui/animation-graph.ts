@@ -2,7 +2,9 @@ import { channelHandles, channelKeys, curveAmount, isDisplayReplacement, keyChan
 import { toBezierCurve, type AnimationCurve, type CurveTarget } from '../animation/animation-curve';
 import { matchesShortcut } from '../controls/input/shortcuts';
 
+// Least height of a graph row; the rows share whatever more the panel has.
 export const graphHeight = 100;
+const graphPadding = 14;
 export type GraphChannel = AnimationChannel | 'all';
 export type GraphLayout = ReturnType<typeof animationGraphLayout>;
 export type HandleSide = 'left' | 'right';
@@ -12,6 +14,7 @@ export type GraphActions = {
     removePoint(key: AnimationKey, point: number): void;
     beginHandleDrag(event: PointerEvent, key: AnimationKey, axis: number, side: HandleSide): void;
     setHandle(key: AnimationKey, axis: number, side: HandleSide, position: [number, number]): void;
+    pickAxis(axis: number): void;
 };
 const axisNames = ['X', 'Y', 'Z'];
 
@@ -22,21 +25,24 @@ function curvePoints(curve: AnimationCurve | undefined) {
 
 /** `axis` is the active one; overlay also draws the channel's other axes, normalize fits each drawn axis to the row by itself. */
 /** `period`: the clip's clipLoopTicks when it loops, so the curves and handles match playback across the loop. */
-export function animationGraphLayout(track: AnimationTrack | undefined, channel: GraphChannel, axis: number, rate = 20, overlay = false, normalize = false, period?: number) {
+/** `held`: the `ranges` a drag started with; they only grow, so what is dragged stays under the pointer. `samples`: each key's incoming segment, evenly spaced. */
+export function animationGraphLayout(track: AnimationTrack, channel: GraphChannel, axis: number, rate = 20, overlay = false, normalize = false, period?: number,
+    { height = graphHeight, pixelsPerTick = 6, held }: { height?: number; pixelsPerTick?: number; held?: number[][] } = {}) {
     const axes = channel === 'all' || !overlay ? [axis] : [0, 1, 2];
-    const firstTick = track?.keys[0]?.tick ?? 0;
-    const duration = (track?.keys[track.keys.length - 1]?.tick ?? firstTick) - firstTick || 1;
+    const firstTick = track.keys[0]?.tick ?? 0;
+    const duration = (track.keys[track.keys.length - 1]?.tick ?? firstTick) - firstTick || 1;
     const value = (key: AnimationKey, at = axis) => channel === 'all' ? (key.tick - firstTick) / duration * 100 : keyChannelValues(key, channel, key.tick, rate)[at];
-    const entries = channelKeys(track?.keys ?? [], channel);
-    const handles = channel === 'all' ? undefined : channelHandles(track?.keys ?? [], channel, rate, period);
-    const values = axes.map(() => [] as number[]);
+    const entries = channelKeys(track.keys, channel);
+    const handles = channel === 'all' ? undefined : channelHandles(track.keys, channel, rate, period);
+    const values = axes.map(() => [] as number[]), samples = new Map<AnimationKey, number[][]>();
     entries.forEach((key, index) => {
         if (index === 0) { axes.forEach((at, slot) => values[slot].push(value(key, at))); return; }
         const previous = entries[index - 1], curve = keyCurve(key, channel);
-        for (let sample = 0; sample <= 24; sample++) {
-            const sampled = channel === 'all' ? undefined : sampleChannelValues(track!.keys, channel, previous.tick + (key.tick - previous.tick) * sample / 24, rate, undefined, period);
-            axes.forEach((at, slot) => values[slot].push(sampled?.[at] ?? value(previous) + (value(key) - value(previous)) * curveAmount(curve, sample / 24)));
-        }
+        const ticks = key.tick - previous.tick, steps = Math.min(48, Math.max(2, Math.ceil(ticks * pixelsPerTick / 8)));
+        const segment = Array.from({ length: steps + 1 }, (_, step) => channel === 'all' ? [value(previous) + (value(key) - value(previous)) * curveAmount(curve, step / steps)]
+            : sampleChannelValues(track.keys, channel, previous.tick + ticks * step / steps, rate, undefined, period));
+        samples.set(key, segment);
+        for (const sample of segment) axes.forEach((at, slot) => values[slot].push(sample[at]));
         // Handles can reach beyond the sampled curve; keep them inside the row too.
         if (curve === 'bezier' && handles) axes.forEach((at, slot) => values[slot].push(handles[index - 1].right[at][1], handles[index].left[at][1]));
         else {
@@ -45,32 +51,44 @@ export function animationGraphLayout(track: AnimationTrack | undefined, channel:
         }
     });
     const bounds = values.map(list => list.reduce(([min, max], entry) => [Math.min(min, entry), Math.max(max, entry)], [Infinity, -Infinity]));
-    const shared = bounds.reduce(([min, max], [low, high]) => [Math.min(min, low), Math.max(max, high)], [0, channel === 'all' ? 100 : 1]);
-    const ranges = bounds.map(([min, max]) => !normalize || !Number.isFinite(min) ? shared : max - min > 1e-9 ? [min, max] : [min - 1, max + 1]);
+    const [low, high] = bounds.reduce(([min, max], [low, high]) => [Math.min(min, low), Math.max(max, high)], channel === 'all' ? [0, 100] : [Infinity, -Infinity]);
+    // At least one unit tall, so rounding noise on a still axis does not fill the row.
+    const margin = Math.max(0, 1 - (high - low)) / 2, shared = [low - margin, high + margin];
+    const ranges = bounds.map(([min, max], slot) => {
+        const fit = !normalize || !Number.isFinite(min) ? shared : max - min > 1e-9 ? [min, max] : [min - 1, max + 1];
+        return held ? [Math.min(fit[0], held[slot][0]), Math.max(fit[1], held[slot][1])] : fit;
+    });
     const range = (at: number) => ranges[Math.max(0, axes.indexOf(at))];
-    const unitsPerPixel = (at = axis) => (range(at)[1] - range(at)[0]) / (graphHeight - 40);
-    return { channel, axis, axes, rate, period, minimum: range(axis)[0], maximum: range(axis)[1], value, handles, unitsPerPixel,
-        y: (value: number, at = axis) => graphHeight - 20 - (value - range(at)[0]) / unitsPerPixel(at) };
+    const unitsPerPixel = (at = axis) => (range(at)[1] - range(at)[0]) / (height - 2 * graphPadding);
+    const [minimum, maximum] = range(axis);
+    // Grid values 1, 2 or 5 × 10ⁿ apart, at least 24 pixels from each other.
+    const least = 24 * unitsPerPixel(), magnitude = 10 ** Math.floor(Math.log10(least));
+    const step = ([1, 2, 5].find(value => value * magnitude >= least) ?? 10) * magnitude;
+    const first = Math.ceil(minimum / step - 1e-6), count = Math.floor(maximum / step + 1e-6) - first + 1;
+    const ticks = Array.from({ length: count }, (_, index) => Number(((first + index) * step).toPrecision(12)));
+    return { channel, axis, axes, rate, height, samples, ranges, minimum, maximum, ticks, value, handles, unitsPerPixel,
+        unit: channel === 'all' ? '%' : channel === 'rotation' ? '°' : '', ownScale: normalize && axes.length > 1,
+        y: (value: number, at = axis) => height - graphPadding - (value - range(at)[0]) / unitsPerPixel(at) };
 }
 
 export function renderAnimationGraph(lane: HTMLElement, track: AnimationTrack, pixelsPerTick: number, layout: GraphLayout,
     selected: Set<number> | undefined, actions: GraphActions): void {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.classList.add('animation-graph'); svg.classList.toggle('overlay', layout.axes.length > 1); svg.setAttribute('aria-hidden', 'true');
+    svg.classList.add('animation-graph'); svg.classList.toggle('axis-colored', layout.channel !== 'all'); svg.setAttribute('aria-hidden', 'true');
     const path = (d: string, className: string) => {
         const element = document.createElementNS('http://www.w3.org/2000/svg', 'path');
         element.setAttribute('d', d); element.setAttribute('class', className); svg.append(element);
         return element;
     };
-    svg.setAttribute('width', '100%'); svg.setAttribute('height', String(graphHeight));
-    for (let i = 0; i <= 4; i++) {
-        const top = 20 + i * (graphHeight - 40) / 4;
-        const line = document.createElementNS(svg.namespaceURI, 'line');
-        line.setAttribute('x2', '100%'); line.setAttribute('y1', String(top)); line.setAttribute('y2', String(top));
-        line.setAttribute('class', 'animation-graph-grid'); svg.append(line);
+    svg.setAttribute('width', '100%'); svg.setAttribute('height', String(layout.height));
+    for (const tick of layout.ticks) {
+        const top = String(layout.y(tick)), line = document.createElementNS(svg.namespaceURI, 'line');
+        line.setAttribute('x2', '100%'); line.setAttribute('y1', top); line.setAttribute('y2', top);
+        line.setAttribute('class', `animation-graph-grid${tick === (layout.channel === 'scale' ? 1 : 0) ? ' rest' : ''}`); svg.append(line);
     }
     const entries = channelKeys(track.keys, layout.channel);
-    for (const axis of layout.axes) {
+    // The active axis last, so its curve and handles stay on top where curves meet.
+    for (const axis of [...layout.axes].sort((a, b) => Number(a === layout.axis) - Number(b === layout.axis))) {
         const active = axis === layout.axis;
         const y = (key: AnimationKey) => layout.y(layout.value(key, axis), axis);
         for (let index = 1; index < entries.length; index++) {
@@ -83,15 +101,13 @@ export function renderAnimationGraph(lane: HTMLElement, track: AnimationTrack, p
                 continue;
             }
             let d = `M${x1} ${y1}`;
-            const samples = Math.min(48, Math.max(2, Math.ceil((x2 - x1) / 8)));
-            for (let i = 1; i <= samples; i++) {
-                const t = i / samples, amount = curveAmount(interpolation, t);
-                const value = layout.channel === 'all' ? layout.value(previous) + (layout.value(key) - layout.value(previous)) * amount
-                    : sampleChannelValues(track.keys, layout.channel, previous.tick + (key.tick - previous.tick) * t, layout.rate, undefined, layout.period)[axis];
-                d += ` L${x1 + (x2 - x1) * t} ${layout.y(value, axis)}`;
-            }
+            const samples = layout.samples.get(key)!;
+            for (let i = 1; i < samples.length; i++) d += ` L${x1 + (x2 - x1) * i / (samples.length - 1)} ${layout.y(samples[i][axis], axis)}`;
             path(d, `animation-graph-curve axis-${axis}${active ? ' active' : ''}`);
-            if (!active) continue;
+            if (!active) {
+                path(d, 'animation-graph-pick').onpointerdown = event => { event.stopPropagation(); actions.pickAxis(axis); };
+                continue;
+            }
             const hit = path(d, 'animation-graph-hit');
             hit.dataset.tick = String(key.tick);
             hit.onpointerdown = event => actions.beginCurveDrag(event, key,
@@ -138,7 +154,7 @@ export function renderAnimationGraph(lane: HTMLElement, track: AnimationTrack, p
             }
         }
         // Value handles of the selected keys beside Bezier segments, as Blender shows the selected keys' handles.
-        entries.forEach((key, index) => {
+        if (active) entries.forEach((key, index) => {
             if (!layout.handles || !selected?.has(key.tick)) return;
             const sides: HandleSide[] = [];
             if (index > 0 && keyCurve(key, layout.channel) === 'bezier') sides.push('left');
@@ -165,9 +181,32 @@ export function renderAnimationGraph(lane: HTMLElement, track: AnimationTrack, p
         });
     }
     lane.prepend(svg);
-    for (const value of [layout.minimum, layout.maximum]) {
+}
+
+/** Fills the row's fixed cell: the grid's values along its right edge and a button per axis, which shows the value at the playhead. */
+export function renderGraphScale(part: HTMLElement, layout: GraphLayout, pickAxis: GraphActions['pickAxis']): void {
+    for (const tick of layout.ticks) {
         const label = document.createElement('span'); label.className = 'animation-graph-value';
-        label.textContent = `${layout.axes.length > 1 ? `${axisNames[layout.axis]} ` : ''}${Number(value.toFixed(3))}${layout.channel === 'all' ? '%' : ''}`;
-        label.style.top = `${layout.y(value)}px`; lane.append(label);
+        label.textContent = `${layout.ownScale ? `${axisNames[layout.axis]} ` : ''}${tick}${layout.unit}`;
+        label.style.top = `${layout.y(tick)}px`; part.append(label);
     }
+    const legend = document.createElement('div'); legend.className = 'animation-graph-legend';
+    legend.style.left = part.style.paddingLeft; part.append(legend);
+    if (layout.channel === 'all') { legend.textContent = '이동·회전·크기 진행률'; return; }
+    for (const [axis, name] of axisNames.entries()) {
+        const button = document.createElement('button'); button.type = 'button'; button.className = `axis-${axis}`;
+        button.dataset.graphAxis = String(axis); button.title = `${name}축 곡선 편집 · 현재 틱의 값`;
+        button.setAttribute('aria-pressed', String(axis === layout.axis));
+        button.append(name, document.createElement('span'));
+        button.onclick = () => pickAxis(axis);
+        legend.append(button);
+    }
+}
+
+export function syncGraphValues(row: HTMLElement, track: AnimationTrack, channel: GraphChannel, tick: number, rate?: number, period?: number): void {
+    if (channel === 'all') return;
+    const values = sampleChannelValues(track.keys, channel, tick, rate, undefined, period);
+    row.querySelectorAll('.animation-graph-legend button > span').forEach((value, axis) => {
+        value.textContent = `${Number(values[axis].toFixed(3))}${channel === 'rotation' ? '°' : ''}`;
+    });
 }

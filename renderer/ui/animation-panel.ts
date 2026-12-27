@@ -9,13 +9,13 @@ import { animationData, animationEventPlacementAt, animationProjectData, animati
 import { animationEasings, animationChannels, animationEndTick, animationLayers, animationPlayback, channelKeys, keyHasChannel, keyCurve, setKeyCurve, keyChannelValues, animationExpression,
     copyKeyChannels, removeKeyChannels, mergeAnimationKey, offsetAnimationChannel, keyTransform, animationTimelineEnd, ticksPerSecond, channelHandles, setKeyHandleType, moveKeyHandle, clipLoopTicks,
     type AnimationChannel, type AnimationClip, type AnimationCurve, type AnimationKey, type AnimationTrack, type AnimationVector } from '../animation/animation-data';
-import { animationGraphLayout, graphHeight, renderAnimationGraph, type GraphChannel, type GraphLayout, type HandleSide } from './animation-graph';
+import { animationGraphLayout, graphHeight, renderAnimationGraph, renderGraphScale, syncGraphValues, type GraphChannel, type GraphLayout, type HandleSide } from './animation-graph';
 import { handleTypes, type HandleType } from '../animation/animation-handles';
 import { mirrorAnimationKey, mirrorName, pairMirrorParts, type MirrorAxis } from '../animation/animation-mirror';
 import { insertCurvePoint, moveCurveControl, removeCurvePoint, toBezierCurve, type CurveTarget } from '../animation/animation-curve';
 import { initAnimationClipControls } from './animation-clips';
 import { setSharedTickPreview } from '../animation/animation-shared-tick-preview';
-import { exportPoseError } from './dialogs/animation-export';
+import { exportSharedTicks } from './dialogs/animation-export';
 import { renderAnimationLayerRow } from './animation-layer-timeline';
 import { initAnimationParticleEditor } from './animation-particle-timeline';
 import { initAnimationSoundEditor } from './animation-sound-timeline';
@@ -64,6 +64,10 @@ panel.innerHTML = `<div class="details-resizer animation-resizer" role="separato
         </div>
         <div class="animation-view-tools" role="group" aria-label="타임라인 보기" data-tab="keys">
             <button id="animation-graph-toggle" type="button" data-icon="&#xE60D;" aria-pressed="false" title="키프레임 / 그래프 보기 전환">그래프</button>
+            <div id="animation-graph-channels" class="animation-tabs" role="group" aria-label="그래프 채널" hidden>
+                <button type="button" data-graph-channel="translation">이동</button><button type="button" data-graph-channel="rotation">회전</button><button type="button" data-graph-channel="scale">크기</button>
+                <button type="button" data-graph-channel="all" title="이동·회전·크기를 하나의 진행률 그래프로 조절">전체</button>
+            </div>
             <button id="animation-graph-overlay" type="button" aria-pressed="false" title="선택한 채널의 X·Y·Z 곡선을 함께 표시 (빨강·초록·파랑)" hidden>XYZ</button>
             <button id="animation-graph-normalize" type="button" aria-pressed="false" title="곡선마다 자기 값 범위를 행 높이에 맞춰 표시" hidden>정규화</button>
             <button id="animation-ghost" type="button" data-icon="&#xE20E;" aria-pressed="false" title="1틱 전 자세를 하늘색 외곽선으로 표시합니다. 그 뒤로 움직인 파츠만 보이며 재생 중에는 숨깁니다.">이전 동작</button>
@@ -221,6 +225,7 @@ const handleLabel = panel.querySelector<HTMLElement>('#animation-handle-label')!
 const handleSelect = panel.querySelector<HTMLSelectElement>('#animation-handle-type')!;
 const mirroredPasteButton = panel.querySelector<HTMLButtonElement>('#animation-paste-mirrored')!;
 const graphOverlayButton = panel.querySelector<HTMLButtonElement>('#animation-graph-overlay')!;
+const graphChannels = panel.querySelector<HTMLElement>('#animation-graph-channels')!;
 const graphNormalizeButton = panel.querySelector<HTMLButtonElement>('#animation-graph-normalize')!;
 const startButton = panel.querySelector<HTMLButtonElement>('#animation-start')!;
 const endButton = panel.querySelector<HTMLButtonElement>('#animation-end')!;
@@ -240,7 +245,9 @@ ghostButton.setAttribute('aria-pressed', String(ghostShown));
 const channelSelect = panel.querySelector<HTMLSelectElement>('#animation-channel')!;
 channelSelect.value = 'all:0';
 const channelLabel = panel.querySelector<HTMLElement>('#animation-channel-label')!;
-let graphMode = false, graphOverlay = false, graphNormalize = false;
+let graphMode = false, graphOverlay = true, graphNormalize = false;
+// Value ranges of the graphs while a drag runs, by track.
+let heldRanges: Map<string, number[][]> | undefined;
 // Keyframe tracks, or one row per particle or sound key.
 let timelineTab: 'keys' | 'particles' | 'sounds' = 'keys';
 const tabButtons = [...panel.querySelectorAll<HTMLButtonElement>('[data-timeline-tab]')];
@@ -265,6 +272,8 @@ let zoomAnchor: { clientX: number; tick: number; scrollLeft: number } | undefine
 let timelineRows: Array<{ type: 'group' | 'object' | 'armature' | 'bone' | 'null' | 'clip' | 'particles' | 'sounds'; id: string; depth: number; clip?: AnimationClip; animated?: boolean; inheritedAnimation?: boolean; expandable?: boolean }> = [];
 let timelineTracks = new Map<string, AnimationTrack>();
 const renderedRows = new Map<number, HTMLElement>();
+// The top of each timeline row and the end of the last one: rows with a graph are taller than the rest.
+let rowTops = [0], graphRowHeight = graphHeight;
 const expandedGroupIds = new Set<string>();
 /** Armatures and bones start unfolded, unlike groups. */
 const collapsedRigIds = new Set<string>();
@@ -380,7 +389,7 @@ sharedTickButton.onclick = () => {
     sharedTickButton.setAttribute('aria-pressed', String(enabled));
     void enqueue(async () => {
         if (!await settle()) return;
-        setSharedTickPreview(enabled ? exportPoseError : undefined);
+        setSharedTickPreview(enabled ? exportSharedTicks : undefined);
         previewAnimation(root); changed(false);
     });
 };
@@ -392,10 +401,34 @@ function loopTicks(): number | undefined {
     return project && clip ? clipLoopTicks(project, clip) : undefined;
 }
 function visibleKeys(track: AnimationTrack): AnimationKey[] { return channelKeys(track.keys, editChannel()); }
+function hasGraph(track: AnimationTrack | undefined): track is AnimationTrack { return graphMode && !!track && visibleKeys(track).length > 0; }
 function graphLayout(track: AnimationTrack | undefined): GraphLayout | undefined {
-    if (!graphMode) return undefined;
+    if (!hasGraph(track)) return undefined;
     const [channel, axis] = channelSelect.value.split(':');
-    return animationGraphLayout(track, channel as GraphChannel, Number(axis), animationData(root)?.tickRate, graphOverlay, graphNormalize, loopTicks());
+    const layout = animationGraphLayout(track, channel as GraphChannel, Number(axis), animationData(root)?.tickRate, graphOverlay, graphNormalize, loopTicks(),
+        { height: graphRowHeight, pixelsPerTick, held: heldRanges?.get(track.id) });
+    heldRanges?.set(track.id, layout.ranges);
+    return layout;
+}
+function placeRows(): void {
+    const graphs = timelineRows.map(row => hasGraph(timelineTracks.get(row.id))), count = graphs.filter(Boolean).length;
+    graphRowHeight = Math.max(graphHeight, Math.floor((timelineScroll.clientHeight - 28 - (graphs.length - count) * 28) / Math.max(1, count)));
+    rowTops = [0];
+    for (const [index, graph] of graphs.entries()) rowTops.push(rowTops[index] + (graph ? graphRowHeight : 28));
+    rows.style.height = `${rowTops[graphs.length]}px`;
+}
+function rowAt(top: number): number {
+    const next = rowTops.findIndex(start => start > top);
+    return Math.max(0, (next < 0 ? rowTops.length : next) - 1);
+}
+function pickGraphChannel(channel: GraphChannel, axis = Number(channelSelect.value.split(':')[1])): void {
+    cancelScrub?.();
+    channelSelect.value = `${channel}:${channel === 'all' ? 0 : axis}`;
+    syncAnimationPanel();
+}
+function syncRowValues(row: HTMLElement): void {
+    const track = timelineTracks.get(row.dataset.id!);
+    if (hasGraph(track)) syncGraphValues(row, track, editChannel(), animationSession(root).tick, animationData(root)?.tickRate, loopTicks());
 }
 // Selected keys whose own or next segment runs on value handles, with the channels their handle type applies to.
 function bezierKeyEntries() {
@@ -640,6 +673,9 @@ function captureTimelineDrag(event: PointerEvent) {
         timelineScroll.removeEventListener('lostpointercapture', cancelPointer);
         if (timelineScroll.hasPointerCapture(event.pointerId)) timelineScroll.releasePointerCapture(event.pointerId);
         if (cancelScrub === cancel) cancelScrub = undefined;
+        const rescale = !!heldRanges?.size;
+        heldRanges = undefined;
+        if (rescale) syncAnimationPanel();
     };
     const cancel = () => { drag.canceled = true; cleanup(); drag.rollback?.(); };
     const cancelPointer = (next: PointerEvent) => { if (next.pointerId === event.pointerId) cancel(); };
@@ -656,6 +692,7 @@ function captureTimelineDrag(event: PointerEvent) {
         next.preventDefault(); next.stopPropagation(); cancel();
     };
     cancelScrub = cancel;
+    heldRanges = new Map();
     // Capture on the scroll container because selecting or moving a key replaces the rows.
     timelineScroll.setPointerCapture(event.pointerId);
     window.addEventListener('pointermove', move, true);
@@ -679,6 +716,7 @@ function beginKeyDrag(event: PointerEvent, id: string, tick: number, value?: { a
             if (!data?.tracks.some(track => track.id === id && track.keys.some(key => key.tick === tick)) || !animationSession(root).enabled) return;
             selectKey(id, tick, additive, true);
             if (!selectedKeys.get(id)?.has(tick)) { syncAnimationPanel(); panel.focus(); return; }
+            if (value) channelSelect.value = `${editChannel()}:${value.axis}`;
             previewAnimation(root, tick); changed(false); panel.focus();
             const entries = selectedKeyEntries();
             const tracks = new Set(entries.map(entry => entry.track));
@@ -870,7 +908,7 @@ function beginCurveDrag(event: PointerEvent, id: string, tick: number, target: C
                     lastX = dx; lastY = dy;
                     // Back at the start, restore the exact original so an untouched preset stays a preset.
                     setKeyCurve(key, editChannel(), dx === 0 && dy === 0 ? interpolation
-                        : moveCurveControl(interpolation, target, dx / width, dy / (Math.abs(height) > 1e-6 ? height : 40 - graphHeight)));
+                        : moveCurveControl(interpolation, target, dx / width, dy / (Math.abs(height) > 1e-6 ? height : layout.y(layout.maximum) - layout.y(layout.minimum))));
                     previewAnimation(root); changed(false);
                 }
                 if (drag.released) break;
@@ -939,6 +977,7 @@ function beginValueHandleDrag(event: PointerEvent, id: string, tick: number, axi
             const data = animationData(root), track = data?.tracks.find(entry => entry.id === id), channel = editChannel();
             const key = track?.keys.find(entry => entry.tick === tick);
             if (!track || !key || channel === 'all' || !animationSession(root).enabled) return;
+            changed(false); // holds the row's range before the handle moves
             // The pointer maps through the layout at the start, so the row rescaling around the moving handle does not feed back.
             const period = loopTicks(), [startTick, startValue] = channelHandles(track.keys, channel, data!.tickRate, period)[channelKeys(track.keys, channel).indexOf(key)][side][axis];
             const original = JSON.stringify(key.handles), before = captureAnimationSnapshot(root)!;
@@ -1017,12 +1056,11 @@ function beginKeyBoxSelection(event: PointerEvent): void {
                     width: `${Math.max(0, Math.min(bounds.left + timelineScroll.clientWidth, right) - visibleLeft)}px`,
                     height: `${Math.max(0, Math.min(viewportBottom, bottom) - visibleTop)}px` });
                 const keys = [...previous];
-                const rowTop = rows.getBoundingClientRect().top, height = graphMode ? graphHeight : 28;
+                const rowTop = rows.getBoundingClientRect().top;
                 const laneLeft = ruler.getBoundingClientRect().left + ruler.clientLeft;
                 // Virtual rows outside the viewport still belong to the selection rectangle.
                 const radius = 10 / Math.SQRT2;
-                const first = Math.max(0, Math.floor((top - rowTop - radius) / height));
-                const last = Math.min(timelineRows.length - 1, Math.floor((bottom - rowTop + radius) / height));
+                const first = rowAt(top - rowTop - radius), last = Math.min(timelineRows.length - 1, rowAt(bottom - rowTop + radius));
                 for (let index = first; index <= last; index++) {
                     const id = timelineRows[index].id, track = timelineTracks.get(id);
                     if (!track) continue;
@@ -1030,7 +1068,7 @@ function beginKeyBoxSelection(event: PointerEvent): void {
                     for (const key of visibleKeys(track)) {
                         const x = laneLeft + key.tick * pixelsPerTick;
                         const hit = (graph?.axes ?? [0]).some(axis => {
-                            const y = rowTop + index * height + (graph ? graph.y(graph.value(key, axis), axis) : 14);
+                            const y = rowTop + rowTops[index] + (graph ? graph.y(graph.value(key, axis), axis) : 14);
                             return y - radius <= bottom && y + radius >= top;
                         });
                         if (x - radius <= right && x + radius >= left && hit) keys.push({ id, tick: key.tick });
@@ -1068,6 +1106,11 @@ export function syncAnimationPanel(): void {
     if (visibilityChanged) window.dispatchEvent(new Event('resize'));
     if (!session.enabled) { syncAnimationGhost(); return; }
     graphButton.setAttribute('aria-pressed', String(graphMode));
+    graphChannels.hidden = graphOverlayButton.hidden = graphNormalizeButton.hidden = !graphMode;
+    for (const channel of graphChannels.querySelectorAll('button')) channel.setAttribute('aria-pressed', String(channel.dataset.graphChannel === editChannel()));
+    graphOverlayButton.disabled = graphNormalizeButton.disabled = editChannel() === 'all';
+    graphOverlayButton.setAttribute('aria-pressed', String(graphOverlay));
+    graphNormalizeButton.setAttribute('aria-pressed', String(graphNormalize));
     globalInterpolationButton.setAttribute('aria-pressed', String(!!data!.globalInterpolation));
     globalBakeButton.hidden = !data!.globalInterpolation;
     panel.classList.toggle('animation-graph-active', graphMode);
@@ -1206,7 +1249,7 @@ function renderAnimationRows(tracks: Map<string, AnimationTrack>): void {
         (_, index) => ({ type: timelineTab as 'particles' | 'sounds', id: String(index), depth: 0 }));
     timelineTracks = filtering ? new Map([...tracks].filter(([id]) => matchesTargetFilter(id))) : tracks;
     renderedRows.clear(); rows.replaceChildren();
-    rows.style.height = `${timelineRows.length * (graphMode ? graphHeight : 28)}px`;
+    placeRows();
     renderVisibleAnimationRows();
     deleteButton.disabled = !selectedKeys.size;
     duplicateButton.disabled = !selectedKeys.size;
@@ -1230,10 +1273,6 @@ function renderAnimationRows(tracks: Map<string, AnimationTrack>): void {
     const types = new Set(handleKeys.flatMap(({ key, channels }) => channels.map(channel => key.handles?.[channel]?.type ?? 'auto-clamped')));
     handleLabel.hidden = !types.size;
     handleSelect.value = types.size === 1 ? [...types][0] : types.size ? 'mixed' : '';
-    graphOverlayButton.hidden = graphNormalizeButton.hidden = !graphMode;
-    graphOverlayButton.disabled = editChannel() === 'all';
-    graphOverlayButton.setAttribute('aria-pressed', String(graphOverlay));
-    graphNormalizeButton.setAttribute('aria-pressed', String(graphNormalize));
     mirroredPasteButton.disabled = !copiedKeys.length;
     emptyMessage.hidden = timelineRows.length > 0;
     if (timelineTab === 'keys') emptyMessage.innerHTML = '파츠를 선택한 뒤 키 추가로 시작하세요.<br>포즈를 바꾸면 현재 틱에 키가 자동으로 기록됩니다.';
@@ -1242,9 +1281,8 @@ function renderAnimationRows(tracks: Map<string, AnimationTrack>): void {
 
 function renderVisibleAnimationRows(): void {
     if (panel.hidden) return;
-    const height = graphMode ? graphHeight : 28;
-    const first = Math.max(0, Math.floor((timelineScroll.scrollTop - 28) / height) - 8);
-    const last = Math.min(timelineRows.length - 1, Math.ceil((timelineScroll.scrollTop + timelineScroll.clientHeight) / height) + 8);
+    const first = Math.max(0, rowAt(timelineScroll.scrollTop - 28) - 8);
+    const last = Math.min(timelineRows.length - 1, rowAt(timelineScroll.scrollTop + timelineScroll.clientHeight) + 8);
     for (const [index, row] of renderedRows) {
         if (index >= first && index <= last || row.contains(document.activeElement)) continue;
         row.remove(); renderedRows.delete(index);
@@ -1256,15 +1294,14 @@ function renderVisibleAnimationRows(): void {
         if (type === 'clip' || type === 'particles' || type === 'sounds') {
             const row = type === 'clip' ? renderAnimationLayerRow(clip!, pixelsPerTick, editAnimation, seekTick)
                 : (type === 'particles' ? particleEditor : soundEditor).renderRow(Number(id), pixelsPerTick);
-            row.dataset.id = id; row.style.top = `${index * height}px`;
+            row.dataset.id = id; row.style.top = `${rowTops[index]}px`;
             const next = [...renderedRows].filter(([other]) => other > index).sort(([a], [b]) => a - b)[0]?.[1];
             rows.insertBefore(row, next ?? null); renderedRows.set(index, row);
             continue;
         }
         const row = document.createElement('div');
         row.className = 'animation-row'; row.dataset.id = id;
-        row.style.top = `${index * height}px`;
-        row.classList.toggle('animation-graph-row', graphMode);
+        row.style.top = `${rowTops[index]}px`;
         row.classList.toggle('selected', selectionIds.has(id));
         const part = document.createElement('div'); part.className = 'animation-part-cell';
         part.style.paddingLeft = `${10 + depth * 16}px`;
@@ -1332,13 +1369,24 @@ function renderVisibleAnimationRows(): void {
         const lane = document.createElement('div'); lane.className = 'animation-lane';
         const track = timelineTracks.get(id);
         const graph = graphLayout(track);
-        if (graph && track) renderAnimationGraph(lane, track, pixelsPerTick, graph, selectedKeys.get(id), {
-            beginCurveDrag: (event, key, target) => beginCurveDrag(event, id, key.tick, target, graph),
-            editCurve: (key, target, dx, dy) => editCurveHandle(id, key.tick, target, dx, dy),
-            removePoint: (key, point) => removeCurvePointAt(id, key.tick, point),
-            beginHandleDrag: (event, key, axis, side) => beginValueHandleDrag(event, id, key.tick, axis, side, graph),
-            setHandle: (key, axis, side, position) => setValueHandle(id, key.tick, axis, side, position),
-        });
+        if (graph && track) {
+            const pickAxis = (axis: number) => {
+                pickGraphChannel(graph.channel, axis);
+                rows.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"] [data-graph-axis="${axis}"]`)?.focus();
+            };
+            row.classList.add('animation-graph-row');
+            row.style.height = `${graph.height}px`;
+            part.style.paddingBottom = `${graph.height - 28}px`; // the name and its buttons keep a plain row's height
+            renderGraphScale(part, graph, pickAxis);
+            renderAnimationGraph(lane, track, pixelsPerTick, graph, selectedKeys.get(id), {
+                beginCurveDrag: (event, key, target) => beginCurveDrag(event, id, key.tick, target, graph),
+                editCurve: (key, target, dx, dy) => editCurveHandle(id, key.tick, target, dx, dy),
+                removePoint: (key, point) => removeCurvePointAt(id, key.tick, point),
+                beginHandleDrag: (event, key, axis, side) => beginValueHandleDrag(event, id, key.tick, axis, side, graph),
+                setHandle: (key, axis, side, position) => setValueHandle(id, key.tick, axis, side, position),
+                pickAxis,
+            });
+        }
         const keys = track ? visibleKeys(track) : [];
         for (const axis of graph?.axes ?? [0]) for (const key of keys) {
             const interpolation = keyCurve(key, editChannel());
@@ -1351,8 +1399,9 @@ function renderVisibleAnimationRows(): void {
                 const value = graph.value(key, axis), axisLabel = graph.axes.length > 1 ? `${'XYZ'[axis]} ` : '';
                 const unitsPerPixel = graph.unitsPerPixel(axis), movesValue = graph.channel !== 'all';
                 marker.dataset.axis = String(axis); marker.style.top = `${graph.y(value, axis)}px`;
-                if (graph.axes.length > 1) marker.classList.add('axis-colored', `axis-${axis}`);
-                marker.title = `${key.tick}틱 · ${axisLabel}${Number(value.toFixed(4))}${graph.channel === 'all' ? '%' : graph.channel === 'rotation' ? '°' : ''}${interpolation === 'step' ? ' · 앞 구간 끊김' : ''} · 드래그: ${movesValue ? '틱·값' : '틱'} 이동${movesValue ? ' · 위아래 방향키: 값 조절' : ''}`;
+                if (movesValue) marker.classList.add('axis-colored', `axis-${axis}`);
+                marker.classList.toggle('inactive', axis !== graph.axis);
+                marker.title = `${key.tick}틱 · ${axisLabel}${Number(value.toFixed(4))}${graph.unit}${interpolation === 'step' ? ' · 앞 구간 끊김' : ''} · 드래그: ${movesValue ? '틱·값' : '틱'} 이동${movesValue ? ' · 위아래 방향키: 값 조절' : ''}`;
                 marker.onpointerdown = event => beginKeyDrag(event, id, key.tick, movesValue ? { axis, unitsPerPixel } : undefined);
                 if (movesValue) marker.onkeydown = event => {
                     if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
@@ -1360,7 +1409,7 @@ function renderVisibleAnimationRows(): void {
                     nudgeKeyValue(id, key.tick, axis, (event.key === 'ArrowUp' ? 4 : -4) * unitsPerPixel, unitsPerPixel);
                 };
             }
-            marker.setAttribute('aria-label', `${label.textContent} ${key.tick}틱 키프레임${graph ? ` · ${channelSelect.selectedOptions[0].textContent} ${graph.axes.length > 1 ? `${'XYZ'[axis]} ` : ''}${Number(graph.value(key, axis).toFixed(4))}${graph.channel === 'all' ? '%' : ''}` : ''}`);
+            marker.setAttribute('aria-label', `${label.textContent} ${key.tick}틱 키프레임${graph ? ` · ${channelSelect.selectedOptions[0].textContent} ${graph.axes.length > 1 ? `${'XYZ'[axis]} ` : ''}${Number(graph.value(key, axis).toFixed(4))}${graph.unit}` : ''}`);
             if (key.disabled) { marker.classList.add('muted'); marker.title += ' · 꺼진 키'; }
             marker.classList.toggle('selected', selectedKeys.get(id)?.has(key.tick) ?? false);
             marker.setAttribute('aria-pressed', String(marker.classList.contains('selected')));
@@ -1379,6 +1428,7 @@ function renderVisibleAnimationRows(): void {
         const line = document.createElement('div'); line.className = 'animation-playhead';
         lane.append(line);
         row.append(part, lane);
+        syncRowValues(row);
         const next = [...renderedRows].filter(([other]) => other > index).sort(([a], [b]) => a - b)[0]?.[1];
         rows.insertBefore(row, next ?? null);
         renderedRows.set(index, row);
@@ -1416,6 +1466,7 @@ function changed(reveal = true): void {
 }
 function animationTimeChanged(reveal = true): void {
     syncAnimationTime();
+    if (graphMode) for (const row of renderedRows.values()) syncRowValues(row);
     notifyAnimationPreview(reveal);
 }
 function notifyAnimationPreview(reveal: boolean): void {
@@ -1510,6 +1561,7 @@ mirroredPasteButton.onclick = () => { cancelScrub?.(); void enqueue(() => pasteK
 for (const [button, toggle] of [[graphOverlayButton, () => graphOverlay = !graphOverlay], [graphNormalizeButton, () => graphNormalize = !graphNormalize]] as const) {
     button.onclick = () => { cancelScrub?.(); toggle(); syncAnimationPanel(); };
 }
+for (const button of graphChannels.querySelectorAll('button')) button.onclick = () => pickGraphChannel(button.dataset.graphChannel as GraphChannel);
 function clampTimelineZoom(value: number): number {
     const fit = Math.max(1, timelineScroll.clientWidth - 258) / Math.max(20, lastKeyTick);
     return Math.max(Math.min(.05, fit), Math.min(80, value));

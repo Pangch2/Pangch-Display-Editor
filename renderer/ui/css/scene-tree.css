@@ -282,6 +282,11 @@
   border-radius: 3px 0 0 3px;
 }
 
+/* The animation panel covers the docks' lower part, so the handle moves above it. */
+body.animation-active .scene-resizer {
+  top: calc((100% + var(--menu-bar-height) - var(--animation-panel-height, 360px)) / 2 - 24px);
+}
+
 .panel-dock.dock-left .scene-resizer {
   right: auto;
   left: auto;

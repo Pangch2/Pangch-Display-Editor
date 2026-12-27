@@ -26,6 +26,10 @@ import { animationCameraObject } from '../../animation/animation-camera';
 const selectedRowsEl = document.getElementById('scene-selected-list');
 // shortcut: lists the first 100 selected rows and counts the rest; page the list if huge selections need picking.
 const maxSelectedRows = 100;
+let selectedRows: ScenePanelRow[] = [];
+/** The tree rows selectedRows was collected from; null collects it again. */
+let selectedRowsSource: ScenePanelRow[] | null = null;
+let pinnedRowsKey = '';
 
 /** Tree rows in the viewport and the pinned selected rows. */
 function sceneRowEls(): HTMLElement[] {
@@ -210,24 +214,62 @@ function makeRowElement(row: ScenePanelRow): HTMLElement {
     return row.type === 'group' ? makeGroupRow(row) : makeObjectRow(row);
 }
 
-/** The selected groups and objects, pinned above the tree so a deep or scrolled-away selection can be picked from the top. */
-export function renderSelectedSceneRows(sel = currentSelection as unknown as ScenePanelSelectionState): void {
+/** The selection in tree order, then the part inside collapsed groups, which has no tree row (index -1). */
+function collectSelectedRows(): ScenePanelRow[] {
+    const { groups, objects } = currentSelection;
+    if (!groups.size && !objects.size) return [];
+    const rows = scenePanelState.visibleRows.filter(row => (row.type === 'group' ? groups : objects).has(row.id));
+    if (rows.length === groups.size + objects.size) return rows;
+    const ud = loadedObjectGroup.userData as LoadedObjectUserData;
+    const listed = new Set(rows.map(row => row.id));
+    const add = (type: ScenePanelRow['type'], id: string) => rows.push({ type, id, depth: 0, parentGroupId: null, visibleIndex: -1 });
+    for (const id of groups) if (!listed.has(id) && ud.groups?.has(id)) add('group', id);
+    for (const id of objects) {
+        if (!listed.has(id) && hasRenderableObject(id, ud) && !isAnimationCameraHidden(loadedObjectGroup, id)) add('object', id);
+    }
+    return rows;
+}
+
+export function refreshSelectedSceneRows(): void {
+    selectedRowsSource = null;
+    scheduleScenePanelRender();
+}
+
+/** Pins the selected groups and objects the tree does not show, so a deep or scrolled-away selection can be picked from the top. */
+function renderPinnedSceneRows(list: HTMLElement): void {
     if (!selectedRowsEl) return;
-    const rows = sel.groups?.size || sel.objects?.size
-        ? scenePanelState.visibleRows.filter(row => (row.type === 'group' ? sel.groups : sel.objects)?.has(row.id))
-        : [];
-    const elements = rows.slice(0, maxSelectedRows).map(row => {
+    if (selectedRowsSource !== scenePanelState.visibleRows) {
+        selectedRowsSource = scenePanelState.visibleRows;
+        selectedRows = collectSelectedRows();
+        pinnedRowsKey = '';
+    }
+    // A row counts as shown while its middle is inside the tree viewport.
+    const first = Math.ceil(list.scrollTop / scenePanelState.rowHeight - 0.5);
+    const last = Math.floor((list.scrollTop + list.clientHeight) / scenePanelState.rowHeight - 0.5);
+    const rows: ScenePanelRow[] = [];
+    let count = 0;
+    for (const row of selectedRows) {
+        if (row.visibleIndex >= first && row.visibleIndex <= last) continue;
+        if (count++ < maxSelectedRows) rows.push(row);
+    }
+    const key = `${count}:${rows.map(getRowKey).join()}`;
+    if (key === pinnedRowsKey) return;
+    pinnedRowsKey = key;
+    const elements = rows.map(row => {
         const el = makeRowElement(row);
         el.classList.replace('scene-virtual-row', 'selected');
         el.style.top = '';
         el.style.paddingLeft = '';
         return el;
     });
-    if (rows.length > maxSelectedRows) {
-        elements.push(Object.assign(document.createElement('div'), { className: 'scene-selected-more', textContent: `외 ${rows.length - maxSelectedRows}개` }));
+    if (count > maxSelectedRows) {
+        elements.push(Object.assign(document.createElement('div'), { className: 'scene-selected-more', textContent: `외 ${count - maxSelectedRows}개` }));
     }
+    const previousHeight = selectedRowsEl.offsetHeight;
     selectedRowsEl.replaceChildren(...elements);
     selectedRowsEl.hidden = !elements.length;
+    // The tree rows stay where they are on screen while the pins above them come and go.
+    list.scrollTop += selectedRowsEl.offsetHeight - previousHeight;
     scheduleSceneExtraFit();
 }
 
@@ -414,8 +456,6 @@ function rebuildSceneRows(): void {
     }
 
     scenePanelState.visibleRows = rows;
-    // Visible indexes moved, so the pinned rows are rebuilt with them.
-    renderSelectedSceneRows();
 }
 
 function syncScenePanelSpacerHeight(): void {
@@ -599,6 +639,7 @@ export function renderVisibleSceneRows(): void {
     content.appendChild(fragment);
     // Scrolling must not revisit every selected object's ancestors.
     syncScenePanelSelection(currentSelection as unknown as ScenePanelSelectionState, false);
+    renderPinnedSceneRows(list);
 
     const elapsed = performance.now() - renderStartMs;
     if (elapsed > 8 && isPbdeLogEnabled('Scene panel viewport render')) {

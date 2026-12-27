@@ -520,18 +520,34 @@
 }
 
 #animation-export-text {
-  flex: 1;
+  flex: 1 0 96px;
   height: auto;
 }
 
 .settings-window.summon-command-window#animation-export-dialog {
-  height: min(640px, calc(100vh - 32px));
+  height: min(680px, calc(100vh - 32px));
 }
 
+/* Only the options scroll, so the save button and the functions stay in view. */
 .animation-export-options {
   display: grid;
-  flex: none;
-  gap: 8px;
+  flex: 0 1 auto;
+  gap: 12px;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-color: #4a4a50 transparent;
+  scrollbar-width: thin;
+}
+
+.animation-export-details summary {
+  width: fit-content;
+  color: #aaa;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.animation-export-details .settings-row {
+  margin-top: 8px;
 }
 
 .animation-export-error {

@@ -16,8 +16,11 @@ export type RigBone = { id: string; name: string; parent: string | null; origin:
  * `start`/`end` (degrees) are left from an earlier blend toward the fill and no longer used; files keep them.
  */
 export type RigJoint = { start: number; end: number };
-/** A Blockbench null object: never exported; with ikTarget (chain end bone) and ikSource (chain start bone) the chain reaches for it and its end bone turns with it, unless ikOff. */
-export type RigNull = { id: string; name: string; parent: string | null; position: Vec3; ikTarget?: string; ikSource?: string; ikPole?: string; ikOff?: true; hidden?: true };
+/**
+ * A Blockbench null object: never exported; with ikTarget (chain end bone) and ikSource (chain start bone) the chain reaches for it and its end bone turns with it, unless ikOff.
+ * rotation: as a bone's, in its parent's frame; size: of its drawn handle only (1 when unset).
+ */
+export type RigNull = { id: string; name: string; parent: string | null; position: Vec3; rotation?: Vec3; size?: number; ikTarget?: string; ikSource?: string; ikPole?: string; ikOff?: true; hidden?: true };
 /** keyed: an animation's IK key at this tick, over the null's own setting. */
 export const isNullIkOn = (point: RigNull, keyed?: boolean): boolean => !!point.ikTarget && !!point.ikSource && (keyed ?? !point.ikOff);
 /**
@@ -57,12 +60,18 @@ export function rigNodeIds(root: Group): Set<string> {
     return new Set((root.userData.rig as RigData | undefined)?.armatures.flatMap(armature => [...armature.bones, ...armature.nulls].map(node => node.id)) ?? []);
 }
 
+/** A node's own rotation; a null that was never turned has none. */
+export const rigTurn = ([x, y, z]: Vec3 = [0, 0, 0]): Matrix4 => new Matrix4().makeRotationFromEuler(new Euler(x * degrees, y * degrees, z * degrees, 'ZYX'));
+const turnAngles = (turn: Matrix4): Vec3 => {
+    const angles = new Euler().setFromRotationMatrix(turn, 'ZYX');
+    return [angles.x / degrees, angles.y / degrees, angles.z / degrees];
+};
+
 export function rigRestLocal(armature: RigArmature, node: RigBone | RigNull): Matrix4 {
     const base = node.parent ? armature.bones.find(bone => bone.id === node.parent)?.origin ?? [0, 0, 0] : [0, 0, 0];
     const at = 'origin' in node ? node.origin : node.position;
     const value = new Matrix4().makeTranslation(at[0] - base[0], at[1] - base[1], at[2] - base[2]);
-    if ('rotation' in node) value.multiply(new Matrix4().makeRotationFromEuler(new Euler(node.rotation[0] * degrees, node.rotation[1] * degrees, node.rotation[2] * degrees, 'ZYX')));
-    return value;
+    return node.rotation ? value.multiply(rigTurn(node.rotation)) : value;
 }
 
 /** Rest (bind) pose of every bone and null in root space. A parent cycle is cut where it closes. */
@@ -84,7 +93,7 @@ export function rigRestWorlds(armature: RigArmature): Map<string, Matrix4> {
     return worlds;
 }
 
-/** Writes a root-space rest pose back as Blockbench origin/rotation; descendants keep their offsets, so they move along. */
+/** Writes a root-space rest pose back as Blockbench origin/rotation; descendants keep their offsets, so they move along. A null takes the position only (setRigNullTurn). */
 export function setRigRestWorld(armature: RigArmature, id: string, world: Matrix4): void {
     const node = armature.bones.find(bone => bone.id === id) ?? armature.nulls.find(point => point.id === id);
     if (!node) return;
@@ -96,14 +105,24 @@ export function setRigRestWorld(armature: RigArmature, id: string, world: Matrix
     const delta = position.clone().sub(new Vector3(...before));
     if ('origin' in node) {
         node.origin = position.toArray() as Vec3;
-        const turn = new Euler().setFromRotationMatrix(new Matrix4().extractRotation(local), 'ZYX');
-        node.rotation = [turn.x / degrees, turn.y / degrees, turn.z / degrees];
+        node.rotation = turnAngles(new Matrix4().extractRotation(local));
     } else node.position = position.toArray() as Vec3;
     if (!delta.lengthSq()) return;
     for (const child of rigDescendants(armature, id)) {
         const value = 'origin' in child ? child.origin : child.position;
         for (let axis = 0; axis < 3; axis++) value[axis] += delta.getComponent(axis);
     }
+}
+
+const nullFrame = (armature: RigArmature, point: RigNull) => new Matrix4().extractRotation(point.parent && rigRestWorlds(armature).get(point.parent) || new Matrix4());
+/** A null's rotation about the root's axes: how far its IK turns the end bone at rest, whichever bone the null is under. */
+export function rigNullTurn(armature: RigArmature, point: RigNull): Matrix4 {
+    const frame = nullFrame(armature, point);
+    return frame.clone().multiply(rigTurn(point.rotation)).multiply(frame.invert());
+}
+export function setRigNullTurn(armature: RigArmature, point: RigNull, turn: Matrix4): void {
+    const frame = nullFrame(armature, point);
+    point.rotation = turnAngles(frame.clone().invert().multiply(turn).multiply(frame));
 }
 
 export function rigDescendants(armature: RigArmature, id: string, parentOf = (node: RigBone | RigNull) => node.parent): (RigBone | RigNull)[] {
@@ -222,6 +241,7 @@ export function copyRigNodes(armature: RigArmature, ids: Iterable<string>): RigC
 /**
  * Adds the clip with new ids and unique names, as Blockbench pastes and duplicates. Top nodes go under `parent` (undefined keeps
  * each one's own parent) at their copied rest pose; IK links inside the clip point at the copies. Returns the new top ids.
+ * shortcut: a turned null pasted under a bone facing another way turns about that bone's axes; keep its rigNullTurn in the clip if that matters.
  */
 export function pasteRigNodes(armature: RigArmature, clip: RigClip, parent?: string | null): string[] {
     const ids = new Map(clip.nodes.map(node => [node.id, crypto.randomUUID()]));
@@ -255,9 +275,10 @@ export function reparentRigNode(armature: RigArmature, id: string, parent: strin
         throw new Error('본은 같은 아마추어의 다른 본 아래로만 옮길 수 있고, 자기 자신이나 자식 아래로는 옮길 수 없습니다.');
     }
     if (node.parent === parent) return;
-    const world = rigRestWorlds(armature).get(id)!;
+    const world = rigRestWorlds(armature).get(id)!, turned = !('origin' in node) && node.rotation ? node : undefined, turn = turned && rigNullTurn(armature, turned);
     node.parent = parent;
     setRigRestWorld(armature, id, world);
+    if (turned) setRigNullTurn(armature, turned, turn!);
 }
 
 /**
@@ -497,7 +518,8 @@ export function validateRig(value: any, objects: Set<string>): asserts value is 
             unique(bone.id); bones.add(bone.id);
         }
         for (const point of armature.nulls) {
-            if (!point || !text(point.name) || !vector(point.position) || !hiddenFlag(point.hidden) || !hiddenFlag(point.ikOff)) throw new Error('잘못된 Null 오브젝트입니다.');
+            if (!point || !text(point.name) || !vector(point.position) || point.rotation !== undefined && !vector(point.rotation)
+                || point.size !== undefined && !(typeof point.size === 'number' && point.size >= 0 && point.size < 1e6) || !hiddenFlag(point.hidden) || !hiddenFlag(point.ikOff)) throw new Error('잘못된 Null 오브젝트입니다.');
             unique(point.id); nulls.add(point.id);
         }
         const parents = new Map<string, string | null>(armature.bones.map((bone: RigBone) => [bone.id, bone.parent]));

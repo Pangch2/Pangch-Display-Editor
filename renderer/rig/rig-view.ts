@@ -12,7 +12,7 @@ import { entityVisibleAttributeName } from '../entity-material';
 import { OverlayBatch } from '../gpu-draw/overlay-batch';
 import { recordStateChange, refreshHistory } from '../controls/undo-redo/scene-history';
 import { animationSession, captureAnimationSnapshot, previewAnimation, recordAnimationTransform, restoreAnimationSnapshot, type AnimationSnapshot } from '../animation/animation-state';
-import { copyRigNodes, findRigNode, isRigNodeHidden, pasteRigNodes, removeRigNode, rigBoneColors, rigDescendants, rigPoseParent, rigRestWorlds, setRigRestWorld,
+import { copyRigNodes, findRigNode, isRigNodeHidden, pasteRigNodes, removeRigNode, rigBoneColors, rigDescendants, rigNullTurn, rigPoseParent, rigRestWorlds, setRigNullTurn, setRigRestWorld,
     type RigArmature, type RigBone, type RigClip, type RigData, type RigNull } from './rig-data';
 import { beginRigEdit, editRig, type RigEdit } from './rig-edit';
 import { rigIkWorlds } from './rig-pose';
@@ -171,9 +171,9 @@ export function rigSelectionBox(): Box3 | undefined {
         if (!found) continue;
         for (const entry of node ? [node] : [...found.armature.bones, ...found.armature.nulls]) {
             const world = new Matrix4().multiplyMatrices(root.matrixWorld, worlds.get(entry.id)!);
-            const bone = 'length' in entry ? entry : undefined;
-            box.union(new Box3().setFromPoints([new Vector3().applyMatrix4(world), new Vector3(0, bone?.length ?? 0, 0).applyMatrix4(world)])
-                .expandByScalar(bone ? bone.width / 2 : nullSize));
+            const length = 'length' in entry ? entry.length : 0;
+            box.union(new Box3().setFromPoints([new Vector3().applyMatrix4(world), new Vector3(0, length, 0).applyMatrix4(world)])
+                .expandByScalar('length' in entry ? entry.width / 2 : nullSize * (entry.size ?? 1)));
         }
     }
     return box.isEmpty() ? undefined : box;
@@ -208,10 +208,9 @@ function syncGizmo(): void {
     // shortcut: the middle is measured again on each sync, so it can shift after a turn about it; keep it through drags if that shows.
     else if (anchorCenter && selection.filter(isNode).length > 1) rigSelectionBox()?.getCenter(view.proxy.position);
     view.proxy.updateMatrixWorld(true);
-    // In edit mode the scale tool sizes bones (length and width) and nulls only move; animation keys may rotate and scale both.
     // The editor's gizmo (toolbar, shortcuts) owns the tool and space; the bone gizmo follows it.
-    const mode = !animating() && !selection.some(id => findRigNode(view!.root, id)?.bone) ? 'translate' : view.editor.mode;
-    if (view.controls.mode !== mode) view.controls.setMode(mode);
+    // In edit mode the scale tool sizes bones (length and width) and null handles.
+    if (view.controls.mode !== view.editor.mode) view.controls.setMode(view.editor.mode);
     if (view.controls.space !== view.editor.space) view.controls.setSpace(view.editor.space);
     if (view.controls.object !== view.proxy) view.controls.attach(view.proxy);
 }
@@ -229,7 +228,7 @@ function nullHandle(armature: RigArmature, point: RigNull, world: Matrix4): { co
     const isIk = !!point.ikTarget && !!point.ikSource, isPole = armature.nulls.some(entry => entry.ikPole === point.id);
     const corners = isIk ? [0, 1, 2, 3, 4, 5, 6, 7].map(index => new Vector3(index & 1 ? 1 : -1, index & 2 ? 1 : -1, index & 4 ? 1 : -1))
         : [0, 1, 2, 3, 4, 5].map(index => new Vector3().setComponent(index >> 1, index & 1 ? 1 : -1));
-    return { corners: corners.map(corner => corner.multiplyScalar(nullSize).applyMatrix4(world)), color: isIk || isPole ? ikColor : nullColor,
+    return { corners: corners.map(corner => corner.multiplyScalar(nullSize * (point.size ?? 1)).applyMatrix4(world)), color: isIk || isPole ? ikColor : nullColor,
         joined: (a, b) => isIk ? [1, 2, 4].includes(a ^ b) : ((a ^ b) === 1) !== isPole };
 }
 
@@ -542,7 +541,7 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
 
     let drag: { pivotEdit: boolean; edit?: RigEdit; animation?: AnimationSnapshot; moved: boolean; position: Vector3; quaternion: Quaternion; scale: Vector3;
         sizes: Map<string, { length: number; width: number }>; values: ReturnType<typeof readGizmoDragValues>;
-        start: Matrix4; rests: (readonly [RigArmature, string, Matrix4])[] } | undefined;
+        start: Matrix4; rests: (readonly [RigArmature, string, Matrix4])[]; nullSizes: [RigNull, number][]; turns: [RigArmature, RigNull, Matrix4, boolean][] } | undefined;
     controls.addEventListener('dragging-changed', event => { getControls().enabled = !(event as unknown as { value: boolean }).value; });
     controls.addEventListener('mouseDown', () => {
         if (!anchorId()) return;
@@ -552,11 +551,17 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
         const sizes = new Map(selection.flatMap(id => { const bone = findRigNode(root, id)?.bone; return bone ? [[id, { length: bone.length, width: bone.width }] as const] : []; }));
         // Moves are measured from where the gizmo starts (the primary or the selection's middle), each top node from its own rest.
         const rests = [...selectedTops()].flatMap(([owner, ids]) => { const worlds = rigRestWorlds(owner); return ids.map(id => [owner, id, worlds.get(id)!.clone()] as const); });
+        const nullSizes = selection.flatMap((id): [RigNull, number][] => { const point = findRigNode(root, id)?.null; return point ? [[point, point.size ?? 1]] : []; });
+        // Each with whether its chain's end bone moves along in this drag.
+        const turns = [...selectedTops()].flatMap(([owner, ids]) => {
+            const moved = new Set(ids.flatMap(id => [id, ...rigDescendants(owner, id).map(node => node.id)]));
+            return owner.nulls.filter(point => ids.includes(point.id)).map((point): [RigArmature, RigNull, Matrix4, boolean] => [owner, point, rigNullTurn(owner, point), moved.has(point.ikTarget ?? '')]);
+        });
         proxy.updateMatrixWorld(true);
         drag = { pivotEdit, edit: pivotEdit || animating() ? undefined : beginRigEdit(root),
             animation: !pivotEdit && animating() ? captureAnimationSnapshot(root) : undefined, moved: false,
             position: proxy.position.clone(), quaternion: proxy.quaternion.clone(), scale: proxy.scale.clone(), sizes, values: readGizmoDragValues(),
-            start: root.matrixWorld.clone().invert().multiply(proxy.matrixWorld), rests };
+            start: root.matrixWorld.clone().invert().multiply(proxy.matrixWorld), rests, nullSizes, turns };
     });
     controls.addEventListener('objectChange', () => {
         if (!drag || !anchorId()) return;
@@ -580,6 +585,9 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
                 bone.length = Math.max(0, snap(size.length * Math.abs(factor.y), size.length, scaleStep, values.align));
                 bone.width = Math.max(0, snap(size.width * across, size.width, scaleStep, values.align));
             }
+            // A null's handle keeps its shape: the axis that moved most sizes all of it.
+            const most = Math.abs(factor.toArray().reduce((a, b) => Math.abs(b - 1) > Math.abs(a - 1) ? b : a));
+            for (const [point, size] of drag.nullSizes) point.size = Math.max(0, snap(size * most, size, scaleStep, values.align));
             rigDragged();
             return;
         }
@@ -589,6 +597,11 @@ export function initRigView({ scene, renderer, getCamera, getControls, root, edi
         if (drag.edit) {
             // One move for every selected subtree; bound displays ride along.
             for (const [owner, id, rest] of drag.rests) setRigRestWorld(owner, id, delta.clone().multiply(rest));
+            // A null turned together with its chain keeps its turn relative to it, or the end bone would turn twice.
+            if (controls.mode === 'rotate') for (const [owner, point, turn, carried] of drag.turns) {
+                const spin = new Matrix4().extractRotation(delta);
+                setRigNullTurn(owner, point, carried ? spin.clone().multiply(turn).multiply(spin.invert()) : spin.multiply(turn));
+            }
             drag.edit.follow();
             rigDragged();
             return;

@@ -156,7 +156,7 @@
   flex-direction: column;
 }
 
-/* Selected groups and objects pinned above the tree; five rows, then it scrolls. */
+/* Selected groups and objects the tree does not show, pinned above it; five rows, then it scrolls. */
 #scene-selected-list {
   flex: none;
   max-height: 140px;

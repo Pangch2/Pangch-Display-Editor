@@ -54,11 +54,15 @@ function setBusy(message: string): void {
   for (const control of dialog.querySelectorAll<HTMLButtonElement | HTMLInputElement>('.summon-command-body :is(button, input)')) control.disabled = true;
 }
 
+function driveFileName(state: DriveState): string {
+  const projectName = (loadedObjectGroup.userData.projectDetails as { name?: string } | undefined)?.name;
+  return (state.fileName ?? (projectName || 'project')).replace(/\.pde$/i, '');
+}
+
 function render(state: DriveState): void {
   account.textContent = state.email ?? '로그인하면 내 드라이브의 PDE 폴더에 .pde 파일을 저장하고, 다른 PC에서도 불러올 수 있습니다.';
   form.hidden = !state.email;
-  const projectName = (loadedObjectGroup.userData.projectDetails as { name?: string } | undefined)?.name;
-  fileName.value = (state.fileName ?? (projectName || 'project')).replace(/\.pde$/i, '');
+  fileName.value = driveFileName(state);
   list.replaceChildren(...(state.files ?? []).map(file => {
     const button = Object.assign(document.createElement('button'), { type: 'button', className: 'project-ui-button', title: `${file.name} 열기` });
     button.append(Object.assign(document.createElement('span'), { textContent: file.name }),
@@ -89,6 +93,15 @@ form.onsubmit = async event => {
   await google.refresh();
   if (saved) status.textContent = '저장했습니다. 이제 Ctrl + S도 이 드라이브 파일에 저장합니다.';
 };
+
+// Ctrl+S+C (save-project.ts): saves without this window, which only opens to log in or show an error.
+window.addEventListener('pde:save-to-drive', async () => {
+  const id = getActiveProjectId();
+  const state = await window.ipcApi.googleDrive.state(id);
+  if (id !== getActiveProjectId()) return;
+  if (state.success && state.email) await saveProject(false, driveFileName(state));
+  else openGoogleDrive();
+});
 
 export function openGoogleDrive(): void {
   if (dialog.open) return;

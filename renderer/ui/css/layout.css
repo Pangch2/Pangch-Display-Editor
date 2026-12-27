@@ -139,7 +139,7 @@ body.animation-active #main-content { bottom: var(--animation-panel-height, 360p
 .animation-target-filter .animation-settings-body label { justify-content: flex-start; }
 .animation-target-filter summary { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
 .animation-filter-targets { display: flex; flex-wrap: wrap; gap: 4px; max-height: 80px; overflow: auto; }
-.animation-row.selected:not(.animation-graph-row) .animation-part-cell { background: #344551; }
+.animation-row.selected .animation-part-cell { background: #344551; }
 .animation-key { position: absolute; top: 9px; width: 10px; height: 10px; padding: 0; border: 1px solid #abc4d4; background: #82a1b5; transform: translateX(-50%) rotate(45deg); cursor: ew-resize; touch-action: none; z-index: 1; }
 .animation-key.selected { background: #70c7ff; border-color: #b8e4ff; }
 .animation-key:hover { scale: 1.3; }
@@ -154,26 +154,38 @@ body.animation-active #main-content { bottom: var(--animation-panel-height, 360p
 #animation-panel [hidden] { display: none; }
 :is(.animation-controls, .animation-tools) button:is([aria-pressed="true"], [aria-selected="true"]) { border-color: var(--ui-accent); background: var(--ui-selected-bg); color: var(--ui-accent); }
 .animation-tools select { color-scheme: dark; max-width: 130px; font-size: 11px; }
-.animation-graph-row { height: 100px; }
+.animation-graph-active .animation-part-cell { padding-right: 46px; }
+.animation-rows .axis-0 { --axis-color: #e0675f; }
+.animation-rows .axis-1 { --axis-color: #7fca5c; }
+.animation-rows .axis-2 { --axis-color: #5f9de0; }
 .animation-graph-row .animation-key { transform: translate(-50%, -50%) rotate(45deg); cursor: move; }
 .animation-graph { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .animation-graph path { fill: none; vector-effect: non-scaling-stroke; }
 .animation-graph-grid { stroke: #37373e; stroke-width: 1; }
-.animation-graph-curve { stroke: #70c7ff; stroke-width: 2; }
+.animation-graph-grid.rest { stroke: #62626d; }
+.animation-graph-curve { stroke: #70c7ff; stroke-width: 2; stroke-linejoin: round; }
+.animation-graph-pick { stroke: transparent; stroke-width: 10; pointer-events: stroke; cursor: pointer; }
 .animation-graph-hit { stroke: transparent; stroke-width: 12; pointer-events: stroke; cursor: ns-resize; touch-action: none; }
 .animation-graph-hold { stroke: #82a1b5; stroke-width: 1; stroke-dasharray: 4 4; }
 .animation-graph-tangent { stroke: #d4ad6a; stroke-width: 1; }
 .animation-graph-handle-line { stroke: #d4ad6a; stroke-width: 1; }
-.animation-value-handle { border-radius: 1px; background: #d4ad6a; }
-.animation-graph.overlay .animation-graph-curve:not(.active) { stroke-width: 1; opacity: .75; }
-.animation-graph.overlay .axis-0, .animation-key.axis-colored.axis-0 { stroke: #e0675f; background: #e0675f; }
-.animation-graph.overlay .axis-1, .animation-key.axis-colored.axis-1 { stroke: #7fca5c; background: #7fca5c; }
-.animation-graph.overlay .axis-2, .animation-key.axis-colored.axis-2 { stroke: #5f9de0; background: #5f9de0; }
+.animation-graph.axis-colored :is(.axis-0, .axis-1, .axis-2) { stroke: var(--axis-color); }
+.animation-graph.axis-colored .animation-graph-curve:not(.active) { stroke-width: 1.5; opacity: .55; }
+.animation-key.axis-colored { border-color: var(--axis-color); }
+.animation-key.axis-colored:not(.disconnected) { background: var(--axis-color); }
+.animation-key.inactive { z-index: 0; }
+.animation-key.inactive:not(.selected, :hover) { opacity: .55; scale: .8; }
 .animation-key.axis-colored.selected { border-color: #fff; box-shadow: 0 0 0 1px #fff; }
 .animation-curve-handle { position: absolute; width: 9px; height: 9px; padding: 0; border: 1px solid #ffe0a5; border-radius: 50%; background: #a67b38; transform: translate(-50%, -50%); cursor: move; touch-action: none; z-index: 1; }
+.animation-value-handle { border-radius: 1px; background: #d4ad6a; }
 .animation-curve-point { width: 11px; height: 11px; border-radius: 2px; background: #f0c674; border-color: #fff3d6; z-index: 2; }
 .animation-curve-handle:focus-visible, .animation-key:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
-.animation-graph-value { position: absolute; left: 4px; transform: translateY(-50%); font-size: 10px; color: #aaa; pointer-events: none; }
+.animation-graph-value { position: absolute; right: 5px; transform: translateY(-50%); font-size: 10px; font-variant-numeric: tabular-nums; color: #aaa; pointer-events: none; }
+.animation-graph-legend { position: absolute; top: 28px; display: grid; gap: 2px; color: #a3a3af; font-size: 10px; }
+.animation-graph-legend button { display: flex; gap: 8px; min-width: 96px; padding: 2px 8px 2px 6px; border: 0; border-left: 3px solid var(--axis-color); background: transparent; color: #a3a3af; font: inherit; font-size: 11px; line-height: 16px; font-variant-numeric: tabular-nums; cursor: pointer; }
+.animation-graph-legend button:hover { background: #ffffff0d; }
+.animation-graph-legend button[aria-pressed="true"] { background: #ffffff1a; color: #fff; }
+.animation-graph-legend button:focus-visible { outline: 1px solid #70c7ff; outline-offset: -1px; }
 .animation-selection-box { position: fixed; pointer-events: none; border: 1px solid #70c7ff; background: rgb(112 199 255 / 15%); z-index: 3; }
 .animation-playhead { position: absolute; left: var(--animation-playhead-left, 0px); top: 0; bottom: 0; width: 1px; background: #f08172; pointer-events: none; }
 .animation-ruler .animation-playhead { z-index: 1; }

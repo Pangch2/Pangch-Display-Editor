@@ -130,14 +130,15 @@ function renderGroup(group: PanelGroup, measure = false): HTMLElement {
 }
 
 function sizeGroup(root: HTMLElement, group: PanelGroup, index: number, count: number): void {
-    const grouped = group.panels.length > 1 && count > 1;
-    const basis = getPanelFlexBasis(group.panels[0], index, count) || (grouped ? '30%' : '');
-    root.style.flex = index === count - 1 ? grouped ? `1 0 ${basis}` : '1 1 0' : basis ? `0 0 ${basis}` : '';
+    // Tab groups and the scene list scroll inside, so a long neighbour would squeeze a last one to nothing.
+    const keepsShare = count > 1 && (group.panels.length > 1 || group.panels[0] === 'scene-objects');
+    const basis = getPanelFlexBasis(group.panels[0], index, count) || (keepsShare ? '30%' : '');
+    root.style.flex = index === count - 1 ? keepsShare ? `1 0 ${basis}` : '1 1 0' : basis ? `0 0 ${basis}` : '';
     root.style.minHeight = count > 1 ? '0' : '';
 }
 
 function syncGroupMinHeight(root: HTMLElement): void {
-    if (!root.classList.contains('panel-group')) return;
+    if (!root.matches('.panel-group, #scene-objects')) return;
     const row = root.firstElementChild as HTMLElement;
     const header = row.hidden ? root.querySelector<HTMLElement>('.panel-section:not(.panel-tab-inactive)')?.firstElementChild as HTMLElement : row;
     root.style.minHeight = `${header?.offsetHeight ?? 0}px`;
@@ -216,7 +217,11 @@ for (const side of dockSides) {
             minimize = wasMinimized ? !restore : minimize;
             dock.classList.toggle('minimized', minimize);
             if (minimize) dock.style.width = '0px';
-            else if (wasMinimized) dock.style.width = '280px';
+            else if (wasMinimized) {
+                dock.style.width = '280px';
+                // Headers measured 0 while the dock was minimized.
+                for (const child of dock.children) syncGroupMinHeight(child as HTMLElement);
+            }
             applyLayout();
             window.removeEventListener('mousemove', move);
             window.removeEventListener('mouseup', stop);

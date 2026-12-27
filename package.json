@@ -1,6 +1,6 @@
 {
   "name": "pangch-display-editor",
-  "version": "0.8.7",
+  "version": "0.8.9",
   "main": "electron-dist/main.js",
   "type": "module",
   "scripts": {

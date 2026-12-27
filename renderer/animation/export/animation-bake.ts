@@ -1,4 +1,4 @@
-import { Box3, MathUtils, Matrix4, Quaternion, Vector3, type Group } from 'three/webgpu';
+import { Box3, MathUtils, Matrix3, Matrix4, Quaternion, Vector3, Vector4, type Group } from 'three/webgpu';
 import { activeAnimation, animationClips, animationLoopPeriod, animationTimelineEnd, minecraftTransformParts, sampleTrack, ticksPerSecond, transformMatrix, type AnimationClip, type AnimationEventPlacement, type AnimationParticle, type AnimationSound, type AnimationTransform } from '../animation-data';
 import type { DisplayTransformParts } from '../display-transformation';
 import { animationCameraPose, animationEventPlacementAt, animationProjectData, animationSession, previewAnimation, selectAnimationClip, setAnimationEnabled, setAnimationPoseFilter } from '../animation-state';
@@ -45,8 +45,8 @@ const tolerance = 0.002;
  * quantize: poses are sent every this many game ticks and the game's interpolation carries the move between them. 1 is every tick.
  * preroll: a part about to move after a hold gets its held pose again one tick earlier, so the move starts from a settled pose.
  * It only applies with merge; without it every moving tick is sent anyway.
- * poseError: with merge, parts update at shared ticks, chosen as far apart as keeps every display's corners within this many blocks
- * of its sampled pose; a part whose running move stays that close, or that rests within half of it, is not written. 0 or unset keeps each part's own merged steps.
+ * poseError: with merge, the update ticks of all parts are planned together, so that the writes go where an error would show most (sharedSteps).
+ * Corners stay within twice this many blocks of their sampled pose, and a larger value gives fewer writes. 0 or unset keeps each part's own merged steps.
  * independent: with merge and no poseError, a part restarts only where its own motion changes, not wherever any part does.
  * Far fewer writes, but parts on longer moves can run ahead of restarted ones while the server lags.
  */
@@ -296,7 +296,7 @@ function bakePrepared({ samples, ticks, snap, forced, base, linear }: PreparedPa
         // unless interpolation_duration 0 is sent with it, even when the pose is unchanged.
         if (target.pose === pose && !forced[index]) return;
         Object.assign(entry(index).m ??= {}, { transformation: target.transformation,
-            interpolation_duration: target.pose === samples[index].pose ? 0 : ticks[to] - ticks[index] });
+            interpolation_duration: target.pose === pose ? 0 : ticks[to] - ticks[index] });
         pose = target.pose;
     };
     // Steps: from `index` the part interpolates to the pose of `to`; a snap step sets its pose at once.
@@ -361,126 +361,374 @@ function cornersWithin(a: ArrayLike<number>, b: ArrayLike<number>, { min, max }:
     return true;
 }
 
-/** A display's box at one sample: its center, its three half edges and the radius of a sphere around it. */
-function placedBox(matrix: number[], box: Box3): { center: Vector3; edges: Vector3[]; radius: number } {
-    const placed = new Matrix4().fromArray(matrix);
-    const edges = box.getSize(new Vector3()).toArray().map((size, axis) => new Vector3().setFromMatrixColumn(placed, axis).multiplyScalar(size / 2));
-    return { center: box.getCenter(new Vector3()).applyMatrix4(placed), edges, radius: edges.reduce((sum, edge) => sum + edge.length(), 0) };
+type PlacedBox = { matrix: Matrix4; inverse: Matrix4; box: Box3; center: Vector3; edges: Vector3[]; normals: Vector3[]; scale: number[]; radius: number };
+
+/** A display's box at one sample: its center, its three half edges, the way its faces look, its scale and the radius of a sphere around it. */
+function placedBox(elements: number[], box: Box3): PlacedBox {
+    const matrix = new Matrix4().fromArray(elements), upright = new Matrix3().getNormalMatrix(matrix), axes = [0, 1, 2], size = box.getSize(new Vector3()).toArray();
+    const columns = axes.map(axis => new Vector3().setFromMatrixColumn(matrix, axis)), edges = columns.map((column, axis) => column.clone().multiplyScalar(size[axis] / 2));
+    return { matrix, inverse: matrix.clone().invert(), box, center: box.getCenter(new Vector3()).applyMatrix4(matrix), edges, scale: columns.map(column => column.length()),
+        normals: axes.map(axis => new Vector3().setFromMatrix3Column(upright, axis).normalize()), radius: edges.reduce((sum, edge) => sum + edge.length(), 0) };
 }
 
-/** True when two placed boxes are within `margin` blocks: no axis across two of their edges separates them. */
-function boxesTouch(a: ReturnType<typeof placedBox>, b: ReturnType<typeof placedBox>, margin: number): boolean {
-    // Most pairs are far apart.
-    if (a.center.distanceTo(b.center) > a.radius + b.radius + margin) return false;
+/** Blocks between two placed boxes on the axis across two of their edges that parts them most: below 0 when they overlap, Infinity past `reach`. */
+function boxGap(a: PlacedBox, b: PlacedBox, reach: number): number {
     const edges = [...a.edges, ...b.edges], apart = a.center.clone().sub(b.center), axis = new Vector3();
+    let gap = -Infinity;
     for (let first = 0; first < 5; first++) for (let second = first + 1; second < 6; second++) {
-        axis.crossVectors(edges[first], edges[second]);
-        let reach = margin * axis.length();
-        for (const edge of edges) reach += Math.abs(edge.dot(axis));
-        if (Math.abs(apart.dot(axis)) > reach) return false;
+        const length = axis.crossVectors(edges[first], edges[second]).length();
+        // Parallel edges span no axis.
+        if (length < 1e-9) continue;
+        gap = Math.max(gap, (Math.abs(apart.dot(axis)) - edges.reduce((sum, edge) => sum + Math.abs(edge.dot(axis)), 0)) / length);
+        if (gap > reach) return Infinity;
     }
-    return true;
+    return gap;
 }
+
+/** A box, moved by `matrix`, as four [x, y, z, w]: its center (w 1) and its half edges (w 0). */
+function boxFrame({ min, max }: Box3, matrix = new Matrix4()): number[] {
+    const [x, y, z] = max.clone().sub(min).divideScalar(2).toArray();
+    return [[min.x + x, min.y + y, min.z + z, 1], [x, 0, 0, 0], [0, y, 0, 0], [0, 0, z, 0]].flatMap(point => new Vector4().fromArray(point).applyMatrix4(matrix).toArray());
+}
+
+// How far a shown pose strays from the sampled one: the first three rows of shown - sampled. It moves the points of a frame by their products.
+function strayOf(shown: ArrayLike<number> | undefined, sampled: ArrayLike<number> | undefined, stray: Float64Array): Float64Array {
+    if (!shown || !sampled) return stray.fill(0);
+    for (let row = 0; row < 3; row++) for (let column = 0; column < 4; column++) stray[row * 4 + column] = shown[column * 4 + row] - sampled[column * 4 + row];
+    return stray;
+}
+
+/** Adds a frame to a form: the upper half of the symmetric 4×4 that strayError sums up a stray with. */
+function addFrame(form: Float64Array, frame: number[], weight = 1): Float64Array {
+    for (let point = 0; point < 16; point += 4) for (let row = 0, entry = 0; row < 4; row++) for (let column = row; column < 4; column++) {
+        form[entry++] += weight * frame[point + row] * frame[point + column];
+    }
+    return form;
+}
+
+/** Mean squared distance a stray moves the corners of the boxes in a form by, times their weights: the same few products however many they are. */
+function strayError(form: Float64Array, stray: Float64Array): number {
+    let sum = 0;
+    for (let row = 0; row < 12; row += 4) {
+        const x = stray[row], y = stray[row + 1], z = stray[row + 2], w = stray[row + 3];
+        sum += x * (form[0] * x + 2 * (form[1] * y + form[2] * z + form[3] * w)) + y * (form[4] * y + 2 * (form[5] * z + form[6] * w)) + z * (form[7] * z + 2 * form[8] * w) + form[9] * w * w;
+    }
+    return sum;
+}
+
+/** A part another one meets: the region where they do, as a frame in each part's own space. Still displays are numbered after the parts. */
+type Meeting = { other: number; own: number[]; theirs: number[]; weight: number; layers: Layer[] };
 
 /**
- * Steps on shared ticks that write each part as rarely as `limit` blocks of error at its corners allow.
- * From each shared tick it takes the furthest sample every part can reach in one straight move within the limit, or rest through within
- * half of it: a part that rests up to the whole limit has to jump that far to catch up, so slow motion visibly stops and starts.
- * A part whose running move still fits up to the next shared tick goes on with it and is not written. But the client starts a move
- * up to a tick late, alike for all writes of one tick, so parts that touch while both move more than `drift` blocks per tick
- * need moves begun in the same tick: any other pair drifts apart by at most `drift` when a tick's writes come a tick late.
- * `shown` is the sample a part displays: a part resting keeps showing an older one.
- * `glides`: the last sample is tick 0 of a loop's next run, which every part must show exactly, as the first run does.
+ * A face lying `depth` blocks in front of another part's face that looks the same way, as an eyelid lies on a face: pushed in further, it is covered.
+ * own, theirs: the corners of the area they share, in each part's own space. front: the part itself is the one in front.
+ * axis, sign: the axis of the front part they look along (1) or against (-1). depth: where the area is thinnest, 0 when the faces cross in it.
+ * weight: grows from 0 to 1 over the first 0.0001 blocks past faceDepth, from 0.8° to 0.6° between the faces and from 20% to 10% between the area's
+ * thinnest and deepest corner, so rounding never decides whether a layer counts and the preview plans what the export does.
  */
-export async function sharedSteps(prepared: PreparedPart[], limit: number, pause: () => Promise<void>, glides = false): Promise<BakeStep[][]> {
-    const { ticks } = prepared[0], last = ticks.length - 1, sampleAt = new Map(ticks.map((tick, index) => [tick, index]));
-    // A smaller limit would only guard late ticks more tightly, at up to twice the writes.
-    const drift = Math.max(limit, 0.01);
-    // Written changes keep their samples, and a move resumes on the sample after a snap.
-    const fixed = new Set([last]);
-    for (const { base, snap } of prepared) {
-        for (const tick of base.keys()) fixed.add(sampleAt.get(tick)!);
-        for (let index = 0; index < last; index++) if (snap[index]) fixed.add(index).add(index + 1);
+type Layer = { front: boolean; own: number[]; theirs: number[]; axis: number; sign: number; depth: number; weight: number };
+
+// Blocks between two faces: closer ones flicker in the game anyway, and up to thinLayer apart hardly any error is small enough to keep them in order.
+const faceDepth = 1e-4, thinLayer = 0.003;
+
+/** The layers of two placed boxes up to `deepest` blocks apart, for the first one. */
+function findLayers(one: PlacedBox, two: PlacedBox, deepest: number): Layer[] {
+    const layers: Layer[] = [], toTwo = two.inverse.clone().multiply(one.matrix), seen = two.box.clone().applyMatrix4(one.inverse.clone().multiply(two.matrix));
+    for (let axis = 0; axis < 3; axis++) for (let other = 0; other < 3; other++) {
+        const along = one.normals[axis].dot(two.normals[other]);
+        if (Math.abs(along) < .9999) continue;
+        // The other box as this one sees it, cut to this one's faces.
+        const across = [0, 1, 2].filter(side => side !== axis), low = across.map(side => Math.max(seen.min.getComponent(side), one.box.min.getComponent(side)));
+        const high = across.map(side => Math.min(seen.max.getComponent(side), one.box.max.getComponent(side)));
+        if (across.some((side, index) => (high[index] - low[index]) * one.scale[side] < .003)) continue;
+        for (const sign of [-1, 1]) {
+            const own = [0, 1, 2, 3].map(corner => new Vector3().setComponent(axis, (sign > 0 ? one.box.max : one.box.min).getComponent(axis))
+                .setComponent(across[0], (corner & 1 ? high : low)[0]).setComponent(across[1], (corner & 2 ? high : low)[1]));
+            const theirs = own.map(point => point.clone().applyMatrix4(toTwo)), plane = (sign * along > 0 ? two.box.max : two.box.min).getComponent(other);
+            // Strands of hair that sway apart lean through each other: in front at one corner and behind at the next, they have no order to keep.
+            const gaps = own.map((point, corner) => point.clone().applyMatrix4(one.matrix).sub(theirs[corner].clone().setComponent(other, plane).applyMatrix4(two.matrix)).dot(one.normals[axis]) * sign);
+            const front = gaps.reduce((sum, gap) => sum + gap) > 0, depths = gaps.map(gap => front ? gap : -gap), depth = Math.max(0, Math.min(...depths));
+            if (depth > deepest) continue;
+            layers.push({ front, own: own.flatMap(point => point.toArray()), theirs: theirs.flatMap(point => point.toArray()),
+                axis: front ? axis : other, sign: front ? sign : sign * Math.sign(along), depth,
+                weight: Math.min(1, (Math.abs(along) - .9999) * 2e4) * Math.max(0, Math.min(1, depth / faceDepth - 1))
+                    * Math.max(0, Math.min(1, 2 - (Math.max(...depths) - depth) / (2e-5 + .1 * depth))) });
+        }
     }
-    const rests = ({ samples, matrices }: PreparedPart, shown: number, from: number, to: number) => {
-        const box = cornerRange(samples[shown]), held = matrices[shown];
-        for (let index = from + 1; index <= to; index++) {
-            if (samples[index].pose === samples[shown].pose) continue;
-            const wanted = matrices[index];
-            if (glides && index === last || !held || !wanted || !cornersWithin(held, wanted, box, limit / 2)) return false;
+    return layers;
+}
+
+/** The meetings of every part at every sample: boxes that overlap or are less than `reach` blocks apart, which counts less the wider the gap is. And the way every part's faces look. */
+async function findMeetings(prepared: PreparedPart[], still: BakedSample[], reach: number, pause: () => Promise<void>): Promise<{ meetings: Meeting[][][]; normals: number[][][] }> {
+    const meetings = prepared.map(({ samples }) => samples.map((): Meeting[] => [])), normals: number[][][] = [];
+    const stillBoxes = still.map(sample => sample.matrix && placedBox(transformMatrix(sample.matrix).elements, cornerRange(sample)));
+    // Parts of one limb keep their place to each other, so a pair is measured again only once that changes.
+    const pairs = new Map<number, { relative: Matrix4; boxes: Box3[]; sides?: Meeting[] }>(), relative = new Matrix4();
+    for (let sample = 0; sample < prepared[0].samples.length; sample++) {
+        const boxes = [...prepared.map(({ samples, matrices }) => matrices[sample] && placedBox(matrices[sample], cornerRange(samples[sample]))), ...stillBoxes];
+        normals.push(boxes.map(box => box ? box.normals.flatMap(normal => normal.toArray()) : []));
+        for (let a = 0; a < prepared.length; a++) {
+            const one = boxes[a];
+            for (let b = a + 1; one && b < boxes.length; b++) {
+                const two = boxes[b];
+                if (!two || one.center.distanceTo(two.center) > one.radius + two.radius + reach) continue;
+                relative.multiplyMatrices(one.inverse, two.matrix);
+                let pair = pairs.get(a * boxes.length + b);
+                if (!pair || !pair.boxes[0].equals(one.box) || !pair.boxes[1].equals(two.box) || pair.relative.elements.some((value, index) => index % 4 < 3 && Math.abs(value - relative.elements[index]) * one.scale[index % 4] > 5e-5)) {
+                    pairs.set(a * boxes.length + b, pair = { relative: relative.clone(), boxes: [one.box, two.box] });
+                    const gap = boxGap(one, two, reach);
+                    if (gap < reach) {
+                        // The larger box as the smaller one sees it, cut to the smaller one.
+                        const [small, large] = one.radius > two.radius ? [two, one] : [one, two], region = large.box.clone().applyMatrix4(small.inverse.clone().multiply(large.matrix));
+                        for (const corner of [region.min, region.max]) corner.clamp(small.box.min, small.box.max);
+                        const frames = [boxFrame(region), boxFrame(region, large.inverse.clone().multiply(small.matrix))], weight = (1 - Math.max(0, gap) / reach) ** 2;
+                        if (small === two) frames.reverse();
+                        const layers = findLayers(one, two, 4 * reach);
+                        pair.sides = [{ other: b, own: frames[0], theirs: frames[1], weight, layers }, { other: a, own: frames[1], theirs: frames[0], weight,
+                            layers: layers.map(layer => ({ ...layer, front: !layer.front, own: layer.theirs, theirs: layer.own })) }];
+                    }
+                }
+                if (!pair.sides) continue;
+                meetings[a][sample].push(pair.sides[0]);
+                if (b < prepared.length) meetings[b][sample].push(pair.sides[1]);
+            }
         }
-        return true;
-    };
-    const moves = ({ samples, matrices }: PreparedPart, shown: number, from: number, to: number) => {
-        if (to === from + 1) return true;
-        const a = samples[shown].matrix, b = samples[to].matrix;
-        if (!a || !b) return false;
-        const along = chord(a, b), box = cornerRange(samples[to]);
-        for (let index = from + 1; index < to; index++) {
-            const wanted = matrices[index];
-            if (!wanted || !cornersWithin(along((ticks[index] - ticks[from]) / (ticks[to] - ticks[from])), wanted, box, limit)) return false;
-        }
-        return true;
-    };
-    const shown = prepared.map(() => 0), steps: BakeStep[][] = prepared.map(() => []);
-    for (let from = 0; from < last;) {
-        let to = from + 1;
-        while (!fixed.has(to)) to++;
-        for (const [position, part] of prepared.entries()) {
-            if (to === from + 1) break;
-            // A part that snaps here starts moving on the next sample, which is already a shared tick.
-            if (part.snap[from]) continue;
-            let reach = from + 1;
-            // A part snapping at `to` only has to reach the sample before it.
-            while (reach < to && (part.snap[reach + 1] || !part.forced[from] && rests(part, shown[position], from, reach + 1) || moves(part, shown[position], from, reach + 1))) reach++;
-            to = reach;
-            if (!(position & 63)) await pause();
-        }
-        // A snap sets its pose at once (a swap fits it to the new model), so the old pose must not move toward it.
-        const ends = prepared.map(part => part.snap[to] ? to - 1 : to);
-        const restart = (position: number) => prepared[position].forced[from] || !rests(prepared[position], shown[position], from, ends[position]) ? from : -1;
-        // The sample where the move each part makes up to `to` began, -1 without one.
-        const starts = prepared.map((part, position) => {
-            const [previous, step] = steps[position].slice(-2);
-            if (part.snap[from]) return -1;
-            return step?.to === from && !step.snap && !part.forced[from] && moves(part, previous.to, step.index, ends[position]) ? step.index : restart(position);
-        });
         await pause();
-        const linked: [number, number][] = [];
-        for (let sample = from; sample < to; sample++) {
-            const fast = prepared.flatMap(({ samples, matrices }, position) => {
-                const now = matrices[sample], next = matrices[sample + 1], box = cornerRange(samples[sample]);
-                return starts[position] < 0 || sample >= ends[position] || !now || !next
-                    || cornersWithin(now, next, box, drift * (ticks[sample + 1] - ticks[sample])) ? [] : [{ position, box: placedBox(now, box) }];
+    }
+    return { meetings, normals };
+}
+
+/** The parts, those together that lie on each other in thin layers and never move against each other. */
+function layerUnits(prepared: PreparedPart[], meetings: Meeting[][][]): number[][] {
+    const units = prepared.map((_, position) => [position]);
+    for (const [position, lists] of meetings.entries()) for (const meeting of lists[0]) {
+        const { other, layers } = meeting;
+        if (other < position || other >= prepared.length || units[other] === units[position] || !layers.some(({ depth }) => depth < thinLayer)) continue;
+        // findMeetings keeps a meeting until the two parts move against each other. A swapped model snaps alone.
+        if (!lists.every(list => list.includes(meeting)) || [position, other].some(part => prepared[part].snap.includes(true, 1))) continue;
+        units[position].push(...units[other]);
+        for (const part of units[other]) units[part] = units[position];
+    }
+    // The small ones follow the large ones.
+    return [...new Set(units)].sort((a, b) => b.length - a.length);
+}
+
+/** A sample moved along with another part that strays: its pose keeps its place on that part, at `base`, as it is shown. */
+function carrySample(sample: BakedSample, base: number[], stray: Float64Array): BakedSample {
+    const sampled = new Matrix4().fromArray(base), shown = sampled.clone();
+    if (!sample.matrix || Math.abs(sampled.determinant()) < 1e-12 || stray.every(value => Math.abs(value) < 1e-6)) return sample;
+    for (let row = 0; row < 3; row++) for (let column = 0; column < 4; column++) shown.elements[column * 4 + row] += stray[row * 4 + column];
+    const moved = shown.multiply(sampled.invert()), turn = new Quaternion().setFromRotationMatrix(new Matrix4().extractRotation(moved)), parts = minecraftTransformParts(sample.matrix);
+    const matrix = { ...parts, translation: new Vector3().fromArray(parts.translation).applyMatrix4(moved).toArray(), left_rotation: turn.multiply(new Quaternion().fromArray(parts.left_rotation)).normalize().toArray() };
+    return { ...sample, transformation: matrix, pose: stringifySnbt(matrix), matrix };
+}
+
+/** The cheapest way found to show the sample `shown` at some sample: from the sample `from`, where `before` was shown, with these steps. */
+type Plan = { cost: number; from: number; before: number; steps: BakeStep[] };
+
+/**
+ * When each part is written, so that the writes left are the ones that spare the most visible error. What shows is a part speeding up, slowing
+ * down or turning unlike its samples (the squared error of its corners' motion in every tick, so one hard jolt counts more than many faint ones)
+ * and parts that meet slipping along or sinking into each other (the squared distance they move apart by). A write costs a few times the
+ * square of `limit` (blocks): where an error would show the moves get short, and where nobody would see it they get long.
+ * A part's corners never stray past twice the limit, a part rests only within half of it, and the last sample is shown exactly.
+ * Every part's cheapest chain of moves and rests is a shortest path over the samples. What two parts do where they meet depends on both, so
+ * the parts are planned in turn, each against what the others last did, which also lets parts of one limb stray together.
+ * Thin layers (an eyelid 0.0007 blocks in front of a face) would sink out of sight at any useful limit, so they keep their order instead:
+ * parts that never move against each other share their writes, and a move ends before a layer of theirs sinks. A layer that does move on
+ * another part, planned first, is aimed at where that part is shown, and every tick it is covered in costs as much as an error of the limit.
+ * That changes the samples of `prepared`: they are the poses to write. `still`: displays that never move, which the parts can sink into as well.
+ */
+export async function sharedSteps(prepared: PreparedPart[], limit: number, pause: () => Promise<void>, still: BakedSample[] = []): Promise<BakeStep[][]> {
+    const { ticks } = prepared[0], last = ticks.length - 1, price = 1.1 * limit ** 2;
+    const spans = ticks.map((tick, index) => index ? tick - ticks[index - 1] : 1), { meetings, normals } = await findMeetings(prepared, still, limit, pause);
+    const originals = prepared.map(({ samples, matrices }) => ({ samples, matrices })), units = layerUnits(prepared, meetings), unitOf: number[][] = [];
+    for (const unit of units) for (const position of unit) unitOf[position] = unit;
+    // What the parts planned so far show, and how many parts write at every sample.
+    const strays = prepared.map(() => ticks.map(() => new Float64Array(12))), steps: BakeStep[][] = [], writers = ticks.map(() => 0), change = new Float64Array(12);
+    /** The part of a larger, planned unit that the unit lies on most as a layer, if it lies on one at every sample. */
+    const carrierOf = (unit: number[]): number | undefined => {
+        const counts = new Map<number, number>(), layered = new Set<number>();
+        for (const position of unit) meetings[position].forEach((list, sample) => list.forEach(({ other, layers }) => {
+            if (!steps[other] || unitOf[other].length <= unit.length || !layers.some(({ weight }) => weight)) return;
+            layered.add(sample);
+            counts.set(other, (counts.get(other) ?? 0) + 1);
+        }));
+        if (layered.size <= last || unit.some(position => prepared[position].snap.includes(true, 1))) return undefined;
+        const [carrier] = [...counts].reduce((best, next) => next[1] > best[1] ? next : best);
+        return prepared[carrier].snap.includes(true, 1) ? undefined : carrier;
+    };
+    const plan = (unit: number[]): BakeStep[] => {
+        for (const { index } of steps[unit[0]] ?? []) writers[index] -= unit.length;
+        const carrier = carrierOf(unit);
+        const members = unit.map(position => {
+            const { matrices } = originals[position], { forced } = prepared[position], boxes = originals[position].samples.map(cornerRange);
+            // Aimed at its sampled pose between two writes of its carrier, a layer would sink. Sample 1 still shows sample 0 and is no aim, except of a loop's next run (glideOn), which is exact.
+            const samples = originals[position].samples.map((sample, index) => carrier === undefined || index < 2 ? sample : carrySample(sample, originals[carrier].matrices[index]!, strays[carrier][index]));
+            const targets = samples.map((sample, index) => sample === originals[position].samples[index] ? matrices[index] : transformMatrix(sample.matrix!).elements);
+            Object.assign(prepared[position], { samples, matrices: targets });
+            // Every meeting of a sample in one form, with the pull of the other parts' strays on it.
+            const pulls = meetings[position].map((list, sample) => {
+                const form = new Float64Array(10), pull = new Float64Array(12);
+                let fixed = 0, any = false;
+                for (const { other, own, theirs, weight } of list) {
+                    if (unit.includes(other)) continue;
+                    any = true;
+                    addFrame(form, own, weight);
+                    if (other >= prepared.length) continue;
+                    const those = strays[other][sample];
+                    for (let point = 0; point < 16; point += 4) for (let row = 0; row < 12; row += 4) {
+                        const moved = those[row] * theirs[point] + those[row + 1] * theirs[point + 1] + those[row + 2] * theirs[point + 2] + those[row + 3] * theirs[point + 3];
+                        fixed += weight * moved * moved;
+                        for (let column = 0; column < 4; column++) pull[row + column] += 2 * weight * moved * own[point + column];
+                    }
+                }
+                return any ? { form, pull, fixed } : undefined;
             });
-            for (let a = 0; a < fast.length; a++) for (let b = a + 1; b < fast.length; b++) {
-                if (boxesTouch(fast[a].box, fast[b].box, limit)) linked.push([fast[a].position, fast[b].position]);
-            }
-            await pause();
-        }
-        for (let settled = false; !settled;) {
-            settled = true;
-            for (const [a, b] of linked) {
-                if (starts[a] === starts[b] || starts[a] < 0 || starts[b] < 0) continue;
-                const behind = starts[a] === from ? b : a;
-                starts[behind] = restart(behind);
-                settled = false;
-            }
-        }
-        prepared.forEach((part, position) => {
-            const list = steps[position];
-            if (part.snap[from]) list.push({ index: from, to: from, snap: true });
-            else if (starts[position] === from) list.push({ index: from, to: ends[position] });
-            else if (starts[position] >= 0) list[list.length - 1].to = ends[position];
-            shown[position] = list[list.length - 1].to;
+            // How far each point of a layer sinks at a sample: 12 factors for the part's own stray, then what the other part's stray adds.
+            const thin = meetings[position].map((list, sample) => list.flatMap(({ other, layers }) => unit.includes(other) || other < prepared.length && !steps[other] ? [] : layers.filter(({ weight }) => weight).map(layer => {
+                const front = layer.front ? position : other, normal = normals[sample][front], those = other < prepared.length ? strays[other][sample] : undefined, rows: number[] = [];
+                for (let point = 0; point < 12; point += 3) {
+                    let theirs = 0;
+                    for (let row = 0; row < 3; row++) {
+                        const factor = (layer.front ? -1 : 1) * layer.sign * normal[layer.axis * 3 + row];
+                        rows.push(factor * layer.own[point], factor * layer.own[point + 1], factor * layer.own[point + 2], factor);
+                        if (those) theirs -= factor * (those[row * 4] * layer.theirs[point] + those[row * 4 + 1] * layer.theirs[point + 1] + those[row * 4 + 2] * layer.theirs[point + 2] + those[row * 4 + 3]);
+                    }
+                    rows.push(theirs);
+                }
+                return { rows, depth: layer.depth, weight: layer.weight };
+            })));
+            return { position, samples, matrices, targets, forced, boxes, pulls, thin, poses: samples.map(({ matrix }) => matrix && minecraftTransformParts(matrix)),
+                forms: boxes.map(box => addFrame(new Float64Array(10), boxFrame(box))), stray: new Float64Array(12), previous: new Float64Array(12) };
         });
-        from = to;
+        type Member = typeof members[number];
+        const { snap } = prepared[unit[0]], forced = ticks.map((_, index) => members.some(member => member.forced[index]));
+        /** How many of its layers are covered then: from half their depth on in part, from all of it on fully. */
+        const covered = ({ thin, stray }: Member, sample: number) => {
+            let sum = 0;
+            for (const { rows, depth, weight } of thin[sample]) {
+                let sunk = -Infinity;
+                for (let at = 0; at < 52; at += 13) {
+                    let point = rows[at + 12];
+                    for (let entry = 0; entry < 12; entry++) point += rows[at + entry] * stray[entry];
+                    sunk = Math.max(sunk, point);
+                }
+                sum += weight * Math.min(1, Math.max(0, sunk / depth * 2 - 1));
+            }
+            return sum;
+        };
+        /** What shows in the tick up to `sample` when the part strays by `stray` there and strayed by `previous` a sample earlier. */
+        const visible = ({ forms, pulls, previous, stray }: Member, sample: number) => {
+            for (let entry = 0; entry < 12; entry++) change[entry] = stray[entry] - previous[entry];
+            const motion = strayError(forms[sample], change) / spans[sample], meeting = pulls[sample];
+            if (!meeting) return motion;
+            let apart = meeting.fixed + strayError(meeting.form, stray);
+            for (let entry = 0; entry < 12; entry++) apart -= meeting.pull[entry] * stray[entry];
+            return motion + Math.max(0, apart) * spans[sample];
+        };
+        const strayAt = new Map(members.map(({ position, stray }) => [position, stray]));
+        const inner = unit.flatMap(position => meetings[position][0].flatMap(({ other, layers }) => unit.includes(other) ? layers.filter(({ front, depth }) => front && depth >= faceDepth).map(layer => ({
+            ...layer, face: strayAt.get(position)!, back: strayAt.get(other)!, normals: normals.map(sample => sample[position].slice(layer.axis * 3, layer.axis * 3 + 3).map(value => value * layer.sign)) })) : []));
+        /** True when the layers within the unit keep a tenth of their depth or more. */
+        const ordered = (sample: number) => inner.every(({ face, back, own, theirs, normals, depth }) => {
+            const normal = normals[sample];
+            for (let point = 0; point < 12; point += 3) {
+                let sunk = 0;
+                for (let row = 0; row < 3; row++) sunk += normal[row] * (back[row * 4] * theirs[point] + back[row * 4 + 1] * theirs[point + 1] + back[row * 4 + 2] * theirs[point + 2] + back[row * 4 + 3]
+                    - face[row * 4] * own[point] - face[row * 4 + 1] * own[point + 1] - face[row * 4 + 2] * own[point + 2] - face[row * 4 + 3]);
+                if (sunk > .9 * depth) return false;
+            }
+            return true;
+        });
+        // Samples in a row with one pose count as the first of them.
+        const same = ticks.map((_, index) => index);
+        for (let index = 1; index <= last; index++) if (!snap[index] && members.every(({ samples }) => samples[index].pose === samples[index - 1].pose)) same[index] = same[index - 1];
+        const plans: Map<number, Plan>[] = ticks.map(() => new Map());
+        const offer = (sample: number, shown: number, next: Plan) => {
+            // Of equally good plans the first one stays: the preview's poses are rounded unlike the export's, and both have to pick the same.
+            if (next.cost < (plans[sample].get(shown)?.cost ?? Infinity) - price / 1000) plans[sample].set(shown, next);
+        };
+        offer(0, 0, { cost: 0, from: -1, before: 0, steps: [{ index: 0, to: 0, snap: true }] });
+        for (let from = 0; from < last; from++) {
+            const next = from + 1, exact = plans[from].get(same[from])?.cost ?? Infinity;
+            // A tick with writes also costs the data pack runs over all passengers, so a write is cheaper where many parts share its tick.
+            const full = price * (1 + 4 * prepared.length / (prepared.length + 4 * writers[from])), most = 2 * full * unit.length;
+            // Showing an older pose only pays while it is cheaper than the sampled one.
+            const open = [...plans[from]].filter(([shown, { cost }]) => shown === same[from] || cost < exact).sort(([, a], [, b]) => a.cost - b.cost).slice(0, 4);
+            for (const [before, { cost }] of open) {
+                // A snap sets its pose at once (a swap fits it to the new model), so the old pose must not move toward it.
+                if (snap[next]) {
+                    offer(next, next, { cost, from, before, steps: [...forced[from] ? [{ index: from, to: from }] : [], { index: next, to: next, snap: true }] });
+                    continue;
+                }
+                // A move resumes on the sample after a snap.
+                if (snap[from]) { offer(next, before, { cost, from, before, steps: [] }); continue; }
+                const unchanged = same[before] === same[next] || members.every(({ samples }) => samples[before].pose === samples[next].pose);
+                if (!forced[from]) {
+                    // A rest counts double: a slow part that stops and catches up shows more than one moving a little off.
+                    if (unchanged || next < last && members.every(({ targets, boxes }) => targets[before] && targets[next] && cornersWithin(targets[before], targets[next], boxes[next], limit / 2))) {
+                        let rest = 0;
+                        for (const member of members) {
+                            strayOf(member.targets[before], member.matrices[from], member.previous);
+                            strayOf(member.targets[before], member.matrices[next], member.stray);
+                            rest += 2 * visible(member, next) + covered(member, next) * limit ** 2;
+                        }
+                        offer(next, before, { cost: cost + rest, from, before, steps: [] });
+                    }
+                    if (unchanged) continue;
+                }
+                // shortcut: a move spans 40 samples at most, which bounds the search; raise it if long straight motion gets too many writes.
+                for (let to = next; to <= Math.min(last, from + 40) && !snap[to]; to++) {
+                    if (to > next && members.some(({ poses }) => !poses[before] || !poses[to])) break;
+                    // A part keeping its pose is not written.
+                    const write = full * members.reduce((sum, { samples, forced: own }) => sum + (!own[from] && samples[before].pose !== samples[to].pose ? 1 : 0), 0);
+                    const room = (plans[to].get(same[to])?.cost ?? Infinity) - cost - write;
+                    let spent = 0, near = true;
+                    const along = members.map(({ poses }) => poses[before] && poses[to] && chord(poses[before], poses[to]));
+                    for (const member of members) strayOf(member.targets[before], member.matrices[from], member.previous);
+                    for (let sample = next; sample <= to && near && spent < room && spent <= most; sample++) {
+                        const amount = (ticks[sample] - ticks[from]) / (ticks[to] - ticks[from]);
+                        for (let index = 0; index < members.length && near; index++) {
+                            const member = members[index], shown = sample < to ? along[index]!(amount) : member.targets[to];
+                            strayOf(shown, member.matrices[sample], member.stray);
+                            // Corners stray at most twice the root of the mean, so most poses need no closer look.
+                            near = strayError(member.forms[sample], member.stray) <= limit ** 2 || !!shown && !!member.matrices[sample] && cornersWithin(shown, member.matrices[sample]!, member.boxes[sample], 2 * limit);
+                            spent += visible(member, sample) + covered(member, sample) * limit ** 2;
+                        }
+                        near &&= sample === to || ordered(sample);
+                        for (const { previous, stray } of members) previous.set(stray);
+                    }
+                    const fits = to === next || near && spent <= most;
+                    if (fits && spent < room) offer(to, same[to], { cost: cost + write + spent, from, before, steps: [{ index: from, to }] });
+                    // A longer move only strays more. A forced write ends the move.
+                    if (!fits || forced[to]) break;
+                }
+            }
+        }
+        const chain: BakeStep[] = forced[last] && !snap[last] ? [{ index: last, to: last }] : [];
+        let sample = last, step = [...plans[last].values()].reduce((best, other) => other.cost < best.cost ? other : best);
+        while (sample > 0) {
+            const { from, before } = step, move = step.steps.find(({ index, to }) => to > index);
+            for (const { position, poses, matrices, targets } of members) {
+                const along = move && poses[before] && poses[sample] && chord(poses[before], poses[sample]);
+                for (let index = from + 1; index <= sample; index++) {
+                    strayOf(snap[index] ? undefined : move && index === sample ? targets[sample] : along ? along((ticks[index] - ticks[from]) / (ticks[sample] - ticks[from])) : targets[before], matrices[index], strays[position][index]);
+                }
+            }
+            chain.unshift(...step.steps);
+            sample = from;
+            step = plans[from].get(before)!;
+        }
+        return [...step.steps, ...chain];
+    };
+    // From the second round on every part knows what the others do; a third changes next to nothing.
+    for (let round = 0; round < 2; round++) for (const unit of units) {
+        const chosen = plan(unit);
+        for (const position of unit) steps[position] = chosen;
+        for (const { index } of chosen) writers[index] += unit.length;
         await pause();
     }
-    prepared.forEach((part, position) => {
-        if (part.snap[last]) steps[position].push({ index: last, to: last, snap: true });
-        else if (part.forced[last]) steps[position].push({ index: last, to: last });
-    });
     return steps;
 }
 
@@ -646,6 +894,7 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
         if (moving && !swaps && !dirty.has('item') && first.id === 'item_display' && isCompound(item)) heads.set(part, item);
     }
     if (!animated.length) throw new Error('애니메이션에서 움직이는 디스플레이가 없습니다.');
+    const moving = new Set(animated.map(({ part }) => part));
     // The client starts an interpolation on its first tick after the packet, which drifts against server ticks.
     // Parts restarting in different ticks drift apart, so every part restarts wherever any part does, until no part adds a tick
     // (unless quality.independent).
@@ -656,6 +905,7 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
             clips[index].glides = true;
             for (let wait = 0; wait <= loopDelay; wait++) frames.push(new Map());
         }
+        const still = clip.parts.flatMap((list, part) => moving.has(part) ? [] : [list[0]]);
         const { parts, ticks } = quantizeSamples(loop?.parts ?? animated.map(({ part }) => clip.parts[part]), loop?.ticks ?? clip.ticks, quality.quantize);
         const sampleIndex = new Map(ticks.map((tick, position) => [tick, position])), breaks = new Set<number>(), added: number[] = [];
         const prepared: PreparedPart[] = [];
@@ -668,7 +918,7 @@ export async function bakeAnimation(root: Group, signal?: AbortSignal, quality: 
             for (const [gameTick, entry] of list[position]) frames[gameTick].set(part, entry);
         });
         if (quality.merge && (quality.poseError ?? 0) > 0) {
-            const shared = await sharedSteps(prepared, quality.poseError!, pause, !!loop);
+            const shared = await sharedSteps(prepared, quality.poseError!, pause, still);
             store(prepared.map((part, position) => bakePrepared(part, undefined, quality, shared[position]).entries));
             continue;
         }

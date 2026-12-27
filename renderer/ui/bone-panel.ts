@@ -11,7 +11,7 @@ import { evaluateMathExpression } from '../math-expression';
 import { handleExpandCollapseShortcut } from './common/expand-collapse';
 import { record } from '../controls/undo-redo/undo-redo';
 import { addRigArmature, addRigBone, addRigIk, addRigNull, autoRigWeights, bindRigObjects, findRigNode, moveRigNodesBeside, moveRigNull, reparentRigNode, rigBoneColors, rigData, rigDescendants,
-    setRigWeight, unbindRigObjects, type RigArmature, type RigBone, type RigNull, type Vec3 } from '../rig/rig-data';
+    rigTurn, setRigWeight, unbindRigObjects, type RigArmature, type RigBone, type RigNull, type Vec3 } from '../rig/rig-data';
 import { beginRigEdit, editRig, type RigEdit } from '../rig/rig-edit';
 import { rigJointPreviewEnabled, setRigJointPreview } from '../rig/rig-joint-preview';
 import { nullIkChain, rigIkSyncPositions } from '../rig/rig-pose';
@@ -424,7 +424,12 @@ function renderProperties(): void {
             bone => !!bone.piecesOnly, (bone, on) => { if (on) bone.piecesOnly = true; else delete bone.piecesOnly; }));
     }
     if (nulls.length) {
-        children.push(vectorFields('위치', nulls.map(point => point.position), (axis, value) => { for (const point of nulls) point.position[axis] = value; }));
+        children.push(vectorFields('위치', nulls.map(point => point.position), (axis, value) => { for (const point of nulls) point.position[axis] = value; }),
+            vectorFields('회전', nulls.map(point => point.rotation ?? [0, 0, 0]), (axis, value) => { for (const point of nulls) (point.rotation ??= [0, 0, 0])[axis] = value; }),
+            field('크기', shared(nulls.map(point => point.size ?? 1)), text => {
+                if (Number(text) < 0) throw new Error('크기는 0 이상이어야 합니다.');
+                for (const point of nulls) point.size = Number(text);
+            }));
         const solving = nulls.filter(point => point.ikTarget && point.ikSource);
         // In animation mode the IK list's switches key the current tick instead (renderIk).
         if (solving.length && !animating()) {
@@ -470,8 +475,8 @@ function keyIk(point: RigNull, on: boolean): void {
 }
 
 /** An IK null as shown but not turned by itself, which leaves its end bone as the bones' keys pose it. */
-function unturnedNull(before: AnimationSnapshot, id: string): Matrix4 {
-    const { matrix, parent } = before.pose.get(id)!, value = new Matrix4().fromArray(before.local.get(id)!.matrix);
+function unturnedNull(before: AnimationSnapshot, point: RigNull): Matrix4 {
+    const { matrix, parent } = before.pose.get(point.id)!, value = new Matrix4().fromArray(before.local.get(point.id)!.matrix).multiply(rigTurn(point.rotation).invert());
     if (parent) value.premultiply(new Matrix4().fromArray(before.pose.get(parent)!.matrix));
     return value.setPosition(matrix[12], matrix[13], matrix[14]);
 }
@@ -487,7 +492,7 @@ function syncIk(point: RigNull): void {
     if (!places.size) return;
     // Bones and nulls are keyed from their shown pose, as a gizmo move keys them.
     const posed: Map<string, number[]> = root.userData.rigPose ??= new Map();
-    for (const [id, at] of places) posed.set(id, (id === point.id ? unturnedNull(before, id) : new Matrix4().fromArray(before.pose.get(id)!.matrix)).setPosition(at).toArray());
+    for (const [id, at] of places) posed.set(id, (id === point.id ? unturnedNull(before, point) : new Matrix4().fromArray(before.pose.get(id)!.matrix)).setPosition(at).toArray());
     recordAnimationTransform(root, before, places.keys(), ['translation', 'rotation']);
     commitAnimationEdit(before);
 }
@@ -505,7 +510,7 @@ function bakeIk(point: RigNull): void {
     const keyed: AnimationSnapshot = { ...before, pose: new Map(before.pose) };
     for (const id of chain) keyed.pose.set(id, free.get(id)!);
     // The end bone's key takes over the null's own turn, or it would turn twice while the IK stays on.
-    (root.userData.rigPose as Map<string, number[]>).set(point.id, unturnedNull(before, point.id).toArray());
+    (root.userData.rigPose as Map<string, number[]>).set(point.id, unturnedNull(before, point).toArray());
     recordAnimationTransform(root, keyed, [], ['rotation']);
     commitAnimationEdit(before);
 }

@@ -324,19 +324,8 @@ function* createSummonCommands(project: Group, limit: number, separate = false, 
       const result: Compound = { ...entity };
       if (type === 'block_display') result.block_state = { id: itemId, ...(Object.keys(part.properties).length ? { properties: part.properties } : {}) };
       transform.copy(matrix).multiply(part.matrix);
-      // Keep tiny basis entries; retain the existing translation/near-integer cleanup.
-      const elements = transform.elements;
-      const zeroTolerance = Math.min(1e-12, 1e-6 * Math.min(Math.hypot(elements[0], elements[1], elements[2]),
-        Math.hypot(elements[4], elements[5], elements[6]), Math.hypot(elements[8], elements[9], elements[10])));
-      let isIdentity = true;
-      for (let index = 0; index < 16; index++) {
-        const value = transform.elements[index];
-        if (!Number.isFinite(Math.fround(value))) throw new Error(`${target}: 변환에 유한하지 않은 숫자가 있습니다.`);
-        const rounded = Math.round(value);
-        const snapped = Math.abs(value - rounded) < (rounded === 0 && index < 12 ? zeroTolerance : 1e-5) ? rounded : value;
-        transform.elements[index] = snapped;
-        if (Math.fround(snapped) !== (index % 5 === 0 ? 1 : 0)) isIdentity = false;
-      }
+      if (transform.elements.some(value => !Number.isFinite(Math.fround(value)))) throw new Error(`${target}: 변환에 유한하지 않은 숫자가 있습니다.`);
+      const isIdentity = snapDisplayMatrix(transform).elements.every((value, index) => Math.fround(value) === (index % 5 === 0 ? 1 : 0));
       const customTransformation = customNbt.transformation;
       const partialTransformation = isCompound(customTransformation)
         && ['translation', 'scale', 'left_rotation', 'right_rotation'].some(key => customTransformation[key] === undefined);
@@ -416,6 +405,34 @@ export function summonPassengerEntities(project: Group, boxes?: (Box3 | undefine
   const entities: Compound[] = [];
   for (const _ of createSummonCommands(project, Infinity, false, (entity, box) => { entities.push(entity); boxes?.push(box); })) { /* drained for its side effect */ }
   return entities;
+}
+
+/** Snaps a display's near-integer values in place, as they are exported; tiny basis entries stay. */
+export function snapDisplayMatrix(matrix: Matrix4): Matrix4 {
+  const { elements } = matrix;
+  const zeroTolerance = Math.min(1e-12, 1e-6 * Math.min(Math.hypot(elements[0], elements[1], elements[2]),
+    Math.hypot(elements[4], elements[5], elements[6]), Math.hypot(elements[8], elements[9], elements[10])));
+  elements.forEach((value, index) => {
+    const rounded = Math.round(value);
+    if (Math.abs(value - rounded) < (rounded === 0 && index < 12 ? zeroTolerance : 1e-5)) elements[index] = rounded;
+  });
+  return matrix;
+}
+
+/** The objects in the order the summon takes them: down the scene tree, then those it misses. */
+export function summonOrder(project: Group): string[] {
+  const data = project.userData, groups = data.groups as Map<string, GroupData> | undefined, objects = new Set<string>(), seenGroups = new Set<string>();
+  const visit = (type: string, id: string) => {
+    if (type !== 'group') { if (data.objectNames?.get(id)?.split('[')[0] !== animationCameraItem) objects.add(id); return; }
+    if (seenGroups.has(id)) return;
+    seenGroups.add(id);
+    for (const child of groups?.get(id)?.children ?? []) visit(child.type, child.id);
+  };
+  for (const { type, id } of data.sceneOrder ?? []) visit(type, id);
+  for (const [id, group] of groups ?? []) if (!group.parent) visit('group', id);
+  for (const id of groups?.keys() ?? []) visit('group', id);
+  for (const id of data.objectUuidToInstance?.keys() ?? []) visit('object', id);
+  return [...objects];
 }
 
 const oversizedEntity =(target: string) => new Error(`${target}: 단일 디스플레이 또는 NBT가 글자 수 제한을 초과해 나눌 수 없습니다.`);
